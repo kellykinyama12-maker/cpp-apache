@@ -1,0 +1,61 @@
+#include "router.h"
+
+#include <format>
+
+#include "resolver.h"
+#include "static_handler.h"
+
+namespace ca {
+
+namespace {
+
+class FixedHandler : public Handler {
+ public:
+  FixedHandler(Exchange& ex, int status) : ex_(ex), status_(status) {}
+  bool resume() override {
+    if (done_ || ex_.cancelled()) return true;
+    if (!started_) {
+      started_ = true;
+      const std::string title = std::format("{} {}", status_, reason_phrase(status_));
+      body_ = std::format("<!doctype html>\n<title>{0}</title>\n<h1>{0}</h1>\n", title);
+      Headers h;
+      h.add("content-type", "text/html; charset=UTF-8");
+      h.add("content-length", std::to_string(body_.size()));
+      const bool head = ex_.request().method == "HEAD";
+      if (!ex_.send_head(status_, h, head)) {
+        ex_.abort();
+        return done_ = true;
+      }
+      if (head) return done_ = true;
+    }
+    auto n = ex_.send_body(Bytes(reinterpret_cast<const uint8_t*>(body_.data()) + off_, body_.size() - off_), true);
+    if (!n) {
+      ex_.abort();
+      return done_ = true;
+    }
+    off_ += *n;
+    return done_ = off_ == body_.size();
+  }
+
+ private:
+  Exchange& ex_;
+  int status_;
+  bool started_ = false;
+  bool done_ = false;
+  std::string body_;
+  size_t off_ = 0;
+};
+
+}  // namespace
+
+std::unique_ptr<Handler> error_handler(Exchange& ex, int status) { return std::make_unique<FixedHandler>(ex, status); }
+
+std::unique_ptr<Handler> route(const Config& config, Exchange& ex) {
+  const Request& r = ex.request();
+  // Transports leave `path` empty for a target they could not parse.
+  if (r.path.empty()) return error_handler(ex, 400);
+  Resolution res = resolve(config, r.path, r.raw_path, r.query);
+  return std::make_unique<StaticHandler>(config, ex, std::move(res));
+}
+
+}  // namespace ca

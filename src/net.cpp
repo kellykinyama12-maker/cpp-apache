@@ -1,0 +1,175 @@
+#include "net.h"
+
+#include <cstring>
+
+#ifdef _WIN32
+#include <mstcpip.h>
+#ifndef SIO_UDP_CONNRESET
+#define SIO_UDP_CONNRESET _WSAIOW(IOC_VENDOR, 12)  // missing from MinGW's headers
+#endif
+#else
+#include <cerrno>
+#endif
+
+namespace ca::net {
+
+Init::Init() {
+#ifdef _WIN32
+  WSADATA wsa;
+  WSAStartup(MAKEWORD(2, 2), &wsa);
+#endif
+}
+
+Init::~Init() {
+#ifdef _WIN32
+  WSACleanup();
+#endif
+}
+
+Socket& Socket::operator=(Socket&& o) noexcept {
+  if (this != &o) {
+    reset();
+    s_ = o.s_;
+    o.s_ = kInvalid;
+  }
+  return *this;
+}
+
+void Socket::reset() noexcept {
+  if (s_ == kInvalid) return;
+#ifdef _WIN32
+  closesocket(s_);
+#else
+  close(s_);
+#endif
+  s_ = kInvalid;
+}
+
+int last_error() noexcept {
+#ifdef _WIN32
+  return WSAGetLastError();
+#else
+  return errno;
+#endif
+}
+
+bool would_block(int err) noexcept {
+#ifdef _WIN32
+  return err == WSAEWOULDBLOCK;
+#else
+  return err == EAGAIN || err == EWOULDBLOCK;
+#endif
+}
+
+std::string error_text(int err) {
+#ifdef _WIN32
+  char buf[256] = {};
+  FormatMessageA(FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS, nullptr, static_cast<DWORD>(err), 0, buf,
+                 sizeof(buf), nullptr);
+  std::string s = buf;
+  while (!s.empty() && (s.back() == '\n' || s.back() == '\r' || s.back() == '.')) s.pop_back();
+  return s + " (" + std::to_string(err) + ")";
+#else
+  return std::string(std::strerror(err)) + " (" + std::to_string(err) + ")";
+#endif
+}
+
+bool set_nonblocking(socket_t s) noexcept {
+#ifdef _WIN32
+  u_long on = 1;
+  return ioctlsocket(s, FIONBIO, &on) == 0;
+#else
+  const int flags = fcntl(s, F_GETFL, 0);
+  return flags >= 0 && fcntl(s, F_SETFL, flags | O_NONBLOCK) == 0;
+#endif
+}
+
+namespace {
+
+std::expected<Socket, std::string> bound(const std::string& address, uint16_t port, int type) {
+  addrinfo hints{};
+  hints.ai_family = AF_UNSPEC;
+  hints.ai_socktype = type;
+  hints.ai_flags = AI_PASSIVE | AI_NUMERICHOST | AI_NUMERICSERV;
+  addrinfo* res = nullptr;
+  const std::string port_text = std::to_string(port);
+  if (getaddrinfo(address.c_str(), port_text.c_str(), &hints, &res) != 0 || !res) {
+    return std::unexpected("not a numeric address: " + address);
+  }
+  Socket s(socket(res->ai_family, res->ai_socktype, res->ai_protocol));
+  if (!s.valid()) {
+    freeaddrinfo(res);
+    return std::unexpected("socket: " + error_text(last_error()));
+  }
+  if (res->ai_family == AF_INET6) {
+    int off = 0;  // also accept IPv4 on "::"
+    setsockopt(s.get(), IPPROTO_IPV6, IPV6_V6ONLY, reinterpret_cast<const char*>(&off), sizeof(off));
+  }
+#ifdef _WIN32
+  // Exclusive ownership of the port (Windows SO_REUSEADDR would let another
+  // process steal it).
+  int on = 1;
+  setsockopt(s.get(), SOL_SOCKET, SO_EXCLUSIVEADDRUSE, reinterpret_cast<const char*>(&on), sizeof(on));
+#else
+  if (type == SOCK_STREAM) {
+    int on = 1;
+    setsockopt(s.get(), SOL_SOCKET, SO_REUSEADDR, &on, sizeof(on));
+  }
+#endif
+  const int rc = ::bind(s.get(), res->ai_addr, static_cast<socklen_type>(res->ai_addrlen));
+  freeaddrinfo(res);
+  if (rc != 0) return std::unexpected("bind " + address + ":" + port_text + ": " + error_text(last_error()));
+  if (!set_nonblocking(s.get())) return std::unexpected("non-blocking: " + error_text(last_error()));
+  return s;
+}
+
+}  // namespace
+
+std::expected<Socket, std::string> bind_udp(const std::string& address, uint16_t port) {
+  auto s = bound(address, port, SOCK_DGRAM);
+  if (!s) return s;
+#ifdef _WIN32
+  // Otherwise an ICMP port-unreachable from one client fails the next
+  // recvfrom with WSAECONNRESET.
+  BOOL off = FALSE;
+  DWORD bytes = 0;
+  WSAIoctl(s->get(), SIO_UDP_CONNRESET, &off, sizeof(off), nullptr, 0, &bytes, nullptr, nullptr);
+#endif
+  int size = 4 << 20;
+  setsockopt(s->get(), SOL_SOCKET, SO_RCVBUF, reinterpret_cast<const char*>(&size), sizeof(size));
+  setsockopt(s->get(), SOL_SOCKET, SO_SNDBUF, reinterpret_cast<const char*>(&size), sizeof(size));
+  return s;
+}
+
+std::expected<Socket, std::string> listen_tcp(const std::string& address, uint16_t port, int backlog) {
+  auto s = bound(address, port, SOCK_STREAM);
+  if (!s) return s;
+  if (::listen(s->get(), backlog) != 0) return std::unexpected("listen: " + error_text(last_error()));
+  return s;
+}
+
+std::string address_text(const sockaddr_storage& a) {
+  char buf[INET6_ADDRSTRLEN] = {};
+  if (a.ss_family == AF_INET) {
+    inet_ntop(AF_INET, &reinterpret_cast<const sockaddr_in&>(a).sin_addr, buf, sizeof(buf));
+  } else if (a.ss_family == AF_INET6) {
+    const auto& a6 = reinterpret_cast<const sockaddr_in6&>(a);
+    // IPv4-mapped addresses are logged as plain IPv4.
+    if (IN6_IS_ADDR_V4MAPPED(&a6.sin6_addr)) {
+      inet_ntop(AF_INET, reinterpret_cast<const uint8_t*>(&a6.sin6_addr) + 12, buf, sizeof(buf));
+    } else {
+      inet_ntop(AF_INET6, &a6.sin6_addr, buf, sizeof(buf));
+    }
+  }
+  return buf;
+}
+
+int poll(pollfd_t* fds, size_t n, int timeout_ms) noexcept {
+#ifdef _WIN32
+  return WSAPoll(fds, static_cast<ULONG>(n), timeout_ms);
+#else
+  return ::poll(fds, static_cast<nfds_t>(n), timeout_ms);
+#endif
+}
+
+}  // namespace ca::net

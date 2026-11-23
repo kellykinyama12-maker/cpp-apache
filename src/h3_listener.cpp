@@ -1,0 +1,350 @@
+#include "h3_listener.h"
+
+#include <algorithm>
+
+#include "cq/crypto/crypto.h"
+#include "cq/wire/packet.h"
+#include "router.h"
+
+namespace ca {
+
+namespace {
+
+constexpr size_t kCidLen = 8;
+// A drained connection closes this long after its last response is
+// acknowledged: closing at once makes Chromium drop responses it has
+// received but not consumed (see cpp-quiche cq_server).
+constexpr cq::Duration kLinger = std::chrono::milliseconds(500);
+
+std::string cid_key(cq::Bytes cid) { return std::string(cid.begin(), cid.end()); }
+
+bool connection_specific(std::string_view name) {
+  // RFC 9114 section 4.2: not allowed in HTTP/3 messages.
+  return name == "connection" || name == "keep-alive" || name == "proxy-connection" ||
+         name == "transfer-encoding" || name == "upgrade";
+}
+
+}  // namespace
+
+struct H3Listener::Stream {
+  std::unique_ptr<H3Exchange> ex;
+  std::unique_ptr<Handler> handler;
+};
+
+struct H3Listener::Session {
+  cq::Connection conn;
+  sockaddr_storage peer{};
+  net::socklen_type peer_len = 0;
+  std::string peer_text;
+  std::vector<std::string> cids;
+  std::unique_ptr<cq::h3::ServerConnection> h3;
+  std::map<uint64_t, Stream> streams;
+  uint64_t request_count = 0;
+  std::optional<Instant> drained_at;
+};
+
+class H3Listener::H3Exchange : public Exchange {
+ public:
+  H3Exchange(Session& s, uint64_t id, const Config& config) : s_(s), id_(id), config_(config) {}
+
+  Result<size_t> read_body(MutBytes out) override {
+    if (cancelled_) return std::unexpected(Error::StreamReset);
+    auto n = s_.h3->recv_body(id_, out);
+    if (!n) {
+      if (n.error() == Error::Done) return size_t{0};
+      return std::unexpected(n.error());
+    }
+    return *n;
+  }
+  bool body_complete() const override { return finished_; }
+
+  Status send_head(int status, const Headers& headers, bool end) override {
+    std::vector<cq::h3::Header> h;
+    h.reserve(headers.size() + 3);
+    h.push_back({":status", std::to_string(status)});
+    for (const auto& [name, value] : headers) {
+      if (!connection_specific(name)) h.push_back({name, value});
+    }
+    if (!headers.contains("date")) h.push_back({"date", http_date(std::chrono::system_clock::now())});
+    if (!headers.contains("server")) h.push_back({"server", config_.server_software});
+    status_ = status;
+    return s_.h3->send_response(id_, h, end);
+  }
+
+  Result<size_t> send_body(Bytes data, bool end) override {
+    if (cancelled_) return std::unexpected(Error::StreamReset);
+    auto n = s_.h3->send_body(id_, data, end);
+    if (n) body_bytes_ += *n;
+    return n;
+  }
+
+  void abort() override {
+    cancelled_ = true;
+    (void)s_.conn.stream_reset(id_, cq::h3::code::kInternalError);
+    (void)s_.conn.stream_stop_sending(id_, cq::h3::code::kInternalError);
+  }
+  bool cancelled() const override { return cancelled_ || s_.conn.closed(); }
+
+  bool finished_ = false;
+  bool cancelled_ = false;
+
+ private:
+  Session& s_;
+  uint64_t id_;
+  const Config& config_;
+};
+
+H3Listener::H3Listener(const Config& config, const cq::tls::ServerConfig& tls, AccessLog& access_log)
+    : config_(config), tls_(tls), access_log_(access_log) {
+  params_.initial_max_data = 16 << 20;
+  params_.initial_max_stream_data_bidi_local = 1 << 20;
+  params_.initial_max_stream_data_bidi_remote = 1 << 20;
+  params_.initial_max_stream_data_uni = 1 << 20;
+  params_.initial_max_streams_bidi = 100;
+  // Control and QPACK streams, plus room for extensions (read and discarded).
+  params_.initial_max_streams_uni = 16;
+  params_.max_idle_timeout = static_cast<uint64_t>(config.idle_timeout_seconds) * 1000;
+}
+
+H3Listener::~H3Listener() = default;
+
+std::expected<void, std::string> H3Listener::open() {
+  auto s = net::bind_udp(config_.address, config_.port);
+  if (!s) return std::unexpected(s.error());
+  sock_ = std::move(*s);
+  return {};
+}
+
+size_t H3Listener::connections() const { return unique_sessions().size(); }
+
+std::vector<std::shared_ptr<H3Listener::Session>> H3Listener::unique_sessions() const {
+  std::vector<std::shared_ptr<Session>> out;
+  for (const auto& [k, s] : sessions_) {
+    if (std::find(out.begin(), out.end(), s) == out.end()) out.push_back(s);
+  }
+  return out;
+}
+
+void H3Listener::on_readable(Instant now) {
+  std::array<uint8_t, 65536> buf{};
+  // Bounded so timers and other sockets get a turn.
+  for (int i = 0; i < 256; ++i) {
+    sockaddr_storage from{};
+    net::socklen_type from_len = sizeof(from);
+    const auto n = recvfrom(sock_.get(), reinterpret_cast<char*>(buf.data()), static_cast<int>(buf.size()), 0,
+                            reinterpret_cast<sockaddr*>(&from), &from_len);
+    if (n < 0) {
+      const int err = net::last_error();
+      if (!net::would_block(err)) log_warn("udp recvfrom: {}", net::error_text(err));
+      return;
+    }
+    if (n == 0) continue;
+    on_datagram(cq::MutBytes(buf.data(), static_cast<size_t>(n)), from, from_len, now);
+  }
+}
+
+void H3Listener::on_datagram(cq::MutBytes dgram, const sockaddr_storage& from, net::socklen_type from_len,
+                             Instant now) {
+  auto header = cq::wire::parse_header(dgram, kCidLen);
+  if (!header) {
+    if (header.error() == Error::InvalidVersion) send_version_negotiation(dgram, from, from_len);
+    return;
+  }
+  if (header->type != cq::wire::PacketType::Short && !cq::version_is_supported(header->version)) {
+    send_version_negotiation(dgram, from, from_len);
+    return;
+  }
+  std::shared_ptr<Session> s;
+  if (auto it = sessions_.find(cid_key(header->dcid.bytes())); it != sessions_.end()) {
+    s = it->second;
+  } else if (header->type == cq::wire::PacketType::Initial && dgram.size() >= 1200 && !stopping_) {
+    s = accept(*header, from, from_len);
+    if (!s) return;
+  } else {
+    return;
+  }
+  s->peer = from;
+  s->peer_len = from_len;
+  auto r = s->conn.recv(dgram, now);
+  if (!r && r.error() != Error::Done && r.error() != Error::CryptoFail) {
+    log_warn("quic {}: {} (close code 0x{:x})", s->peer_text, cq::to_string(r.error()),
+             s->conn.local_close_code().value_or(0));
+  }
+  serve(*s, now);
+  flush(s, now);
+}
+
+std::shared_ptr<H3Listener::Session> H3Listener::accept(const cq::wire::Header& h, const sockaddr_storage& from,
+                                                        net::socklen_type from_len) {
+  std::array<uint8_t, kCidLen> scid{};
+  if (!cq::crypto::random_bytes(scid)) return nullptr;
+  auto conn = cq::Connection::accept(h.version, h.dcid.bytes(), scid, tls_, params_);
+  if (!conn) {
+    log_warn("quic accept failed: {}", cq::to_string(conn.error()));
+    return nullptr;
+  }
+  auto s = std::make_shared<Session>(Session{std::move(*conn), from, from_len, net::address_text(from), {}, nullptr,
+                                             {}, 0, std::nullopt});
+  s->cids = {cid_key(scid), cid_key(h.dcid.bytes())};
+  for (const auto& k : s->cids) sessions_[k] = s;
+  return s;
+}
+
+void H3Listener::start_request(Session& s, cq::h3::Event& ev) {
+  auto ex = std::make_unique<H3Exchange>(s, ev.stream_id, config_);
+  Request& r = ex->request();
+  r.protocol = "HTTP/3";
+  r.peer = s.peer_text;
+  for (auto& [name, value] : ev.headers) {
+    if (name == ":method") r.method = value;
+    else if (name == ":scheme") r.scheme = value;
+    else if (name == ":authority") r.authority = value;
+    else if (name == ":path") r.target = value;
+    else if (!name.starts_with(':')) r.headers.add(name, value);
+  }
+  if (r.authority.empty()) {
+    if (auto host = r.headers.get("host")) r.authority = std::string(*host);
+  }
+  if (auto t = parse_target(r.target)) {
+    r.path = std::move(t->path);
+    r.raw_path = std::move(t->raw_path);
+    r.query = std::move(t->query);
+  }
+  Stream st;
+  st.handler = route(config_, *ex);
+  st.ex = std::move(ex);
+  s.streams.emplace(ev.stream_id, std::move(st));
+}
+
+void H3Listener::resume_all(Session& s) {
+  for (auto it = s.streams.begin(); it != s.streams.end();) {
+    Stream& st = it->second;
+    if (!st.handler->resume()) {
+      ++it;
+      continue;
+    }
+    // A response that is complete while the request body is still arriving:
+    // stop reading it (RFC 9114 section 4.1.1).
+    if (!st.ex->body_complete() && !st.ex->cancelled()) {
+      (void)s.conn.stream_stop_sending(it->first, cq::h3::code::kNoError);
+    }
+    access_log_.write(AccessEntry{&st.ex->request(), st.ex->status(), st.ex->body_bytes_sent(),
+                                  std::chrono::system_clock::now()});
+    it = s.streams.erase(it);
+  }
+}
+
+void H3Listener::serve(Session& s, Instant now) {
+  if (!s.conn.handshake_confirmed()) {
+    if (stopping_) s.conn.close(0x00, false);  // NO_ERROR
+    return;
+  }
+  if (!s.h3) s.h3 = std::make_unique<cq::h3::ServerConnection>(s.conn);
+  if (!s.h3->process()) {
+    if (!s.conn.closed()) log_warn("h3 {}: connection error 0x{:x}", s.peer_text, s.h3->close_code().value_or(0));
+    for (auto& [id, st] : s.streams) st.ex->cancelled_ = true;
+    resume_all(s);
+    return;
+  }
+  bool want_goaway = stopping_;
+  while (auto ev = s.h3->poll()) {
+    auto it = s.streams.find(ev->stream_id);
+    switch (ev->type) {
+      case cq::h3::Event::Type::Headers:
+        if (ev->trailers) break;  // not used by the handlers yet
+        start_request(s, *ev);
+        if (config_.max_requests && ++s.request_count >= config_.max_requests) want_goaway = true;
+        break;
+      case cq::h3::Event::Type::Data: break;  // handlers read in resume()
+      case cq::h3::Event::Type::Finished:
+        if (it != s.streams.end()) it->second.ex->finished_ = true;
+        break;
+      case cq::h3::Event::Type::Reset:
+        if (it != s.streams.end()) it->second.ex->cancelled_ = true;
+        break;
+      case cq::h3::Event::Type::GoAway: want_goaway = true; break;
+    }
+  }
+  resume_all(s);
+  if (want_goaway && !s.h3->goaway_id() && s.h3->goaway()) {
+    log_info("h3 {}: GOAWAY {}", s.peer_text, *s.h3->goaway_id());
+  }
+  (void)s.h3->process();
+  if (s.h3->drained() && s.streams.empty()) {
+    if (!s.drained_at) s.drained_at = now;
+    if (now - *s.drained_at >= kLinger) s.h3->close();
+  }
+}
+
+void H3Listener::flush(const std::shared_ptr<Session>& s, Instant now) {
+  std::array<uint8_t, 1500> out{};
+  for (int i = 0; i < 64; ++i) {
+    auto n = s->conn.send(out, now);
+    if (!n) break;
+    // A failed send is a lost packet; QUIC recovery resends.
+    sendto(sock_.get(), reinterpret_cast<const char*>(out.data()), static_cast<int>(*n), 0,
+           reinterpret_cast<const sockaddr*>(&s->peer), s->peer_len);
+  }
+  if (s->conn.closed()) remove(s);
+}
+
+void H3Listener::remove(const std::shared_ptr<Session>& s) {
+  for (auto& [id, st] : s->streams) st.ex->cancelled_ = true;
+  resume_all(*s);
+  for (const auto& k : s->cids) sessions_.erase(k);
+}
+
+void H3Listener::on_tick(Instant now) {
+  for (const auto& s : unique_sessions()) {
+    bool due = false;
+    if (const auto t = s->conn.next_timeout(); t && *t <= now) {
+      s->conn.on_timeout(now);
+      due = true;
+    }
+    // Drained connections close after the linger; nothing else wakes them.
+    if (s->drained_at && now - *s->drained_at >= kLinger && s->h3 && !s->conn.closed()) {
+      s->h3->close();
+      due = true;
+    }
+    if (due) {
+      serve(*s, now);
+      flush(s, now);
+    }
+  }
+}
+
+std::optional<Instant> H3Listener::next_timeout() const {
+  std::optional<Instant> next;
+  for (const auto& [k, s] : sessions_) {
+    if (const auto t = s->conn.next_timeout(); t && (!next || *t < *next)) next = t;
+  }
+  return next;
+}
+
+void H3Listener::begin_shutdown(Instant now) {
+  stopping_ = true;
+  for (const auto& s : unique_sessions()) {
+    serve(*s, now);
+    flush(s, now);
+  }
+}
+
+void H3Listener::send_version_negotiation(cq::Bytes dgram, const sockaddr_storage& from,
+                                          net::socklen_type from_len) {
+  // Only for datagrams that could be an Initial (RFC 9000 section 6.1).
+  if (dgram.size() < 1200 || (dgram[0] & 0x80) == 0) return;
+  const size_t dcid_len = dgram[5];
+  if (6 + dcid_len >= dgram.size()) return;
+  const size_t scid_len = dgram[6 + dcid_len];
+  if (7 + dcid_len + scid_len > dgram.size()) return;
+  const cq::Bytes dcid = dgram.subspan(6, dcid_len);
+  const cq::Bytes scid = dgram.subspan(7 + dcid_len, scid_len);
+  const uint32_t versions[] = {cq::kVersion1, cq::kVersion2};
+  std::array<uint8_t, 600> out{};
+  if (auto n = cq::wire::write_version_negotiation(scid, dcid, versions, 0x40, out)) {
+    sendto(sock_.get(), reinterpret_cast<const char*>(out.data()), static_cast<int>(*n), 0,
+           reinterpret_cast<const sockaddr*>(&from), from_len);
+  }
+}
+
+}  // namespace ca

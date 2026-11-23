@@ -1,0 +1,75 @@
+#pragma once
+
+// Minimal portable socket layer: Winsock on Windows, BSD sockets elsewhere.
+
+#include <cstdint>
+#include <expected>
+#include <string>
+
+#ifdef _WIN32
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#else
+#include <arpa/inet.h>
+#include <fcntl.h>
+#include <netdb.h>
+#include <netinet/in.h>
+#include <poll.h>
+#include <sys/socket.h>
+#include <unistd.h>
+#endif
+
+namespace ca::net {
+
+#ifdef _WIN32
+using socket_t = SOCKET;
+using socklen_type = int;
+inline constexpr socket_t kInvalid = INVALID_SOCKET;
+using pollfd_t = WSAPOLLFD;
+#else
+using socket_t = int;
+using socklen_type = socklen_t;
+inline constexpr socket_t kInvalid = -1;
+using pollfd_t = pollfd;
+#endif
+
+// Winsock startup/cleanup for the process lifetime.
+class Init {
+ public:
+  Init();
+  ~Init();
+  Init(const Init&) = delete;
+  Init& operator=(const Init&) = delete;
+};
+
+// Owns a socket.
+class Socket {
+ public:
+  Socket() = default;
+  explicit Socket(socket_t s) noexcept : s_(s) {}
+  Socket(Socket&& o) noexcept : s_(o.s_) { o.s_ = kInvalid; }
+  Socket& operator=(Socket&& o) noexcept;
+  ~Socket() { reset(); }
+  Socket(const Socket&) = delete;
+  Socket& operator=(const Socket&) = delete;
+  socket_t get() const noexcept { return s_; }
+  bool valid() const noexcept { return s_ != kInvalid; }
+  void reset() noexcept;
+
+ private:
+  socket_t s_ = kInvalid;
+};
+
+int last_error() noexcept;
+bool would_block(int err) noexcept;
+std::string error_text(int err);
+bool set_nonblocking(socket_t s) noexcept;
+// A bound UDP or TCP (listening) socket for `address`:`port`. "::" listens on
+// IPv6 and IPv4.
+std::expected<Socket, std::string> bind_udp(const std::string& address, uint16_t port);
+std::expected<Socket, std::string> listen_tcp(const std::string& address, uint16_t port, int backlog = 512);
+// "1.2.3.4" / "::1" without the port.
+std::string address_text(const sockaddr_storage& a);
+int poll(pollfd_t* fds, size_t n, int timeout_ms) noexcept;
+
+}  // namespace ca::net
