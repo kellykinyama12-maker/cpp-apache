@@ -109,6 +109,7 @@ def make_root(work: str) -> str:
     os.makedirs(os.path.join(root, "noindex"))
     files = {
         "index.html": EDGE_PAGE.encode(),
+        "discovery.html": EDGE_DISCOVERY_PAGE.encode(),
         "hello.txt": b"hello from cpp-apache\n",
         "1mb.bin": pattern(1000000),
         "docs/index.html": b"docs index\n",
@@ -251,6 +252,177 @@ async def aioquic_checks(port: int):
     print("PASS aioquic: static semantics (27 requests)")
 
 
+def h1_exchange(port: int, raw: bytes, tls: bool = True, expect_close: bool = False, timeout: float = 10) -> bytes:
+    """Sends `raw` on a fresh connection and returns everything read until
+    the server closes (or, unless expect_close, until `timeout`)."""
+    sock = socket.create_connection(("127.0.0.1", port), timeout=timeout)
+    if tls:
+        ctx = ssl.create_default_context()
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+        ctx.set_alpn_protocols(["http/1.1"])
+        sock = ctx.wrap_socket(sock, server_hostname="localhost")
+    sock.sendall(raw)
+    data = b""
+    try:
+        while True:
+            chunk = sock.recv(65536)
+            if not chunk:
+                break
+            data += chunk
+    except (socket.timeout, TimeoutError):
+        if expect_close:
+            raise AssertionError(f"server did not close: {data[:200]!r}")
+    except (ConnectionResetError, ssl.SSLError):
+        pass
+    sock.close()
+    return data
+
+
+def responses(data: bytes):
+    """Splits a byte stream into (status, headers, body) for Content-Length framed responses."""
+    out = []
+    while data:
+        head, sep, rest = data.partition(b"\r\n\r\n")
+        if not sep:
+            raise AssertionError(f"incomplete response: {data[:200]!r}")
+        lines = head.split(b"\r\n")
+        status = int(lines[0].split(b" ")[1])
+        hdrs = {}
+        for line in lines[1:]:
+            k, _, v = line.partition(b":")
+            hdrs.setdefault(k.strip().lower(), v.strip())
+        n = int(hdrs.get(b"content-length", b"0"))
+        out.append((status, hdrs, rest[:n]))
+        data = rest[n:]
+    return out
+
+
+def h1_checks(port: int, tls_port: bool, alt_svc: bytes = None):
+    host = b"Host: localhost\r\n"
+    # Keep-alive and pipelining: three requests in one write, answered in order.
+    data = h1_exchange(port, b"GET /hello.txt HTTP/1.1\r\n" + host + b"\r\n"
+                       b"HEAD /1mb.bin HTTP/1.1\r\n" + host + b"\r\n"
+                       b"GET /m0.bin HTTP/1.1\r\n" + host + b"Connection: close\r\n\r\n", tls_port, expect_close=True)
+    rs = responses(data.replace(b"content-length: 1000000\r\n", b"content-length: 0\r\nx-head-length: 1000000\r\n", 1))
+    expect([r[0] for r in rs] == [200, 200, 200], f"pipelined statuses {[r[0] for r in rs]}")
+    expect(rs[0][2] == b"hello from cpp-apache\n", "pipelined body 1")
+    expect(rs[1][1].get(b"x-head-length") == b"1000000" and rs[1][2] == b"", "HEAD keeps Content-Length, no body")
+    expect(rs[2][2] == pattern(1000) and rs[2][1].get(b"connection") == b"close", "Connection: close honored")
+    if alt_svc:
+        expect(rs[0][1].get(b"alt-svc") == alt_svc, f"Alt-Svc {rs[0][1].get(b'alt-svc')}")
+    else:
+        expect(b"alt-svc" not in rs[0][1], "no Alt-Svc without HTTP/3")
+    # 1 MB body, ranges and conditional requests.
+    (status, hdrs, body), = responses(h1_exchange(port, b"GET /1mb.bin HTTP/1.1\r\n" + host + b"Connection: close\r\n\r\n",
+                                                  tls_port, expect_close=True))
+    expect(status == 200 and body == pattern(1000000), f"1 MB over HTTP/1.1 ({len(body)} bytes)")
+    (status, hdrs, body), = responses(h1_exchange(
+        port, b"GET /1mb.bin HTTP/1.1\r\n" + host + b"Range: bytes=26-51\r\nConnection: close\r\n\r\n", tls_port, True))
+    expect(status == 206 and body == pattern(52)[26:], "range over HTTP/1.1")
+    # HTTP/1.0 closes by default and needs no Host.
+    data = h1_exchange(port, b"GET /hello.txt HTTP/1.0\r\n\r\n", tls_port, expect_close=True)
+    expect(data.startswith(b"HTTP/1.1 200") and b"connection: close" in data, "HTTP/1.0 request")
+    # Smuggling-prone framing is refused, and the connection closed.
+    for raw, want in [(b"POST / HTTP/1.1\r\n" + host + b"Content-Length: 3\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n", 400),
+                      (b"POST / HTTP/1.1\r\n" + host + b"Content-Length: 3\r\nContent-Length: 4\r\n\r\nabcd", 400),
+                      (b"GET / HTTP/1.1\r\n\r\n", 400),
+                      (b"GET / HTTP/1.1\r\n" + host + b"X: a\r\n b\r\n\r\n", 400),
+                      (b"GET / HTTP/2.0\r\n" + host + b"\r\n", 505),
+                      (b"POST / HTTP/1.1\r\n" + host + b"Content-Length: 99999999999\r\n\r\n", 413)]:
+        data = h1_exchange(port, raw, tls_port, expect_close=True)
+        expect(data.startswith(b"HTTP/1.1 %d" % want), f"{raw[:40]!r}: {data[:30]!r}, want {want}")
+    # Expect: 100-continue for a request the handler answers without the body:
+    # no 100, the final status, and the connection closes (body unread).
+    data = h1_exchange(port, b"POST /hello.txt HTTP/1.1\r\n" + host + b"Content-Length: 5\r\nExpect: 100-continue\r\n\r\n",
+                       tls_port, expect_close=True)
+    expect(data.startswith(b"HTTP/1.1 405") and b"100 Continue" not in data, f"Expect: {data[:40]!r}")
+    # A body that is sent anyway is discarded with the connection.
+    data = h1_exchange(port, b"POST /hello.txt HTTP/1.1\r\n" + host + b"Content-Length: 5\r\n\r\nhelloGET / HTTP/1.1\r\n"
+                       + host + b"\r\n", tls_port, expect_close=True)
+    expect(data.count(b"HTTP/1.1 ") == 1, "no request parsed from an unread body")
+    print(f"PASS {'https' if tls_port else 'http'}/1.1: pipelining, keep-alive, HEAD, 1 MB, range, HTTP/1.0, "
+          f"framing errors, Expect")
+
+
+EDGE_DISCOVERY_PAGE = """<!doctype html>
+<html><head><title>alt-svc discovery</title></head><body>pending
+<script>
+async function run() {
+  const nav = performance.getEntriesByType("navigation")[0].nextHopProtocol;
+  const seen = [];
+  for (let i = 0; i < 60; ++i) {
+    const url = "/hello.txt?n=" + i;
+    const r = await fetch(url, {cache: "no-store"});
+    await r.text();
+    const e = performance.getEntriesByName(new URL(url, location).href)[0];
+    seen.push(e ? e.nextHopProtocol : "?");
+    if (seen[seen.length - 1] === "h3") break;
+    await new Promise(res => setTimeout(res, 100));
+  }
+  const out = {
+    navigation: nav === "http/1.1" ? "ok" : "FAIL first load used " + nav,
+    "switched-to-h3": seen[seen.length - 1] === "h3" ? "ok after " + seen.length + " fetches" : "FAIL " + seen.join(","),
+  };
+  document.body.textContent = "RESULT " + JSON.stringify(out);
+}
+run();
+</script></body></html>
+"""
+
+
+def edge_discovery(edge: str, port: int, pin: str, work: str) -> bool:
+    """Edge without --origin-to-force-quic-on: the first load is HTTPS/1.1,
+    Alt-Svc advertises h3, and later fetches must switch to HTTP/3."""
+    name = "edge-alt-svc"
+    netlog = os.path.join(work, f"netlog-{name}.json")
+    args = [edge, "--headless=new", "--disable-gpu", "--no-first-run", "--no-default-browser-check",
+            "--disable-background-networking", "--disable-component-update", "--disable-sync",
+            f"--user-data-dir={os.path.join(work, 'profile-' + name)}", "--enable-quic",
+            f"--ignore-certificate-errors-spki-list={pin}", "--host-resolver-rules=MAP localhost 127.0.0.1",
+            f"--log-net-log={netlog}", "--virtual-time-budget=60000", "--dump-dom",
+            f"https://localhost:{port}/discovery.html"]
+    r = subprocess.run(args, capture_output=True, text=True, timeout=120)
+    marker = r.stdout.find("RESULT ")
+    if marker < 0:
+        print(f"FAIL {name}: no verdict: {r.stdout[:300]!r}")
+        return False
+    import json
+    verdict = json.loads(r.stdout[marker + 7:].split("<", 1)[0])
+    if not verdict["switched-to-h3"].startswith("ok"):
+        # Chromium only accepts QUIC to an Alt-Svc endpoint whose certificate
+        # chains to a publicly trusted root (ProofVerifierChromium allows
+        # unknown roots only for --origin-to-force-quic-on hosts). With a test
+        # certificate, check that Edge found our Alt-Svc, connected to the
+        # advertised port, and stopped only at that check.
+        raw = open(netlog, encoding="utf-8").read().rstrip()
+        if not raw.endswith("}"):
+            raw = raw.rstrip(",") + "]}"
+        log = json.loads(raw)
+        names = {v: k for k, v in log["constants"]["logEventTypes"].items()}
+        found = attempted = False
+        reason = ""
+        for e in log["events"]:
+            n, p = names.get(e["type"], ""), e.get("params", {})
+            if n == "HTTP_STREAM_JOB_CONTROLLER_ALT_SVC_FOUND" and f"quic localhost:{port}" in p.get("alt_svc", ""):
+                found = True
+            if n == "QUIC_SESSION" and p.get("port") == port:
+                attempted = True
+            if n == "QUIC_SESSION_CLOSED" and "details" in p and not reason:
+                reason = p["details"]
+        known_root_only = "CERTIFICATE_VERIFY_FAILED" in reason
+        verdict["alt-svc-found"] = "ok" if found else "FAIL Edge did not record our Alt-Svc"
+        verdict["quic-attempted"] = "ok" if attempted else "FAIL no QUIC session to the advertised port"
+        verdict["switched-to-h3"] = ("ok: stopped only by Chromium's known-root check for Alt-Svc QUIC "
+                                     "(a publicly trusted certificate completes the switch)"
+                                     if found and attempted and known_root_only else verdict["switched-to-h3"][:200])
+    failed = [k for k, v in verdict.items() if not v.startswith("ok")]
+    print(f"{'FAIL' if failed else 'PASS'} {name}:")
+    for k, v in verdict.items():
+        print(f"     {k}: {v}")
+    return not failed
+
+
 async def shutdown_check(server: subprocess.Popen, port: int):
     async with connect("127.0.0.1", port, configuration=client_config(), create_protocol=Client) as c:
         h, b = await c.request("/hello.txt")
@@ -290,16 +462,31 @@ def h3spec(distro: str, port: int) -> bool:
     return True
 
 
-def start(server_exe, port, root, cert, key, log_path):
+def start(server_exe, port, root, log_path, *extra):
     log = open(log_path, "a")
     flags = subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0
-    proc = subprocess.Popen([server_exe, "--h3-only", f"--port={port}", f"--root={root}", f"--tls-cert={cert}",
-                             f"--tls-key={key}", "--address=0.0.0.0", "--grace-seconds=5"],
-                            stdout=log, stderr=log, creationflags=flags)
+    proc = subprocess.Popen([server_exe, f"--port={port}", f"--root={root}", "--address=0.0.0.0",
+                             "--grace-seconds=5", *extra], stdout=log, stderr=log, creationflags=flags)
     time.sleep(0.8)
     if proc.poll() is not None:
         raise RuntimeError(f"cpp-apache exited with {proc.returncode}; see {log_path}")
     return proc, log
+
+
+def free_ports() -> int:
+    # A port number free for both TCP (HTTP/1.1) and UDP (HTTP/3). TCP first:
+    # Windows reserves many TCP ranges (Hyper-V, WSL) that UDP does not.
+    for _ in range(20):
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as t:
+            t.bind(("127.0.0.1", 0))
+            p = t.getsockname()[1]
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as u:
+            try:
+                u.bind(("127.0.0.1", p))
+                return p
+            except OSError:
+                continue
+    raise RuntimeError("no free port")
 
 
 def main() -> int:
@@ -312,12 +499,24 @@ def main() -> int:
     work = tempfile.mkdtemp(prefix="ca_interop_")
     root = make_root(work)
     cert, key, pin = make_certificate(work)
-    log_path = os.path.join(work, "server.log")
-    port = free_port()
+    port = free_ports()
     ok = True
-    proc, log = start(args.server, port, root, cert, key, log_path)
+    procs = []
     try:
+        proc, log = start(args.server, port, root, os.path.join(work, "server.log"), "--http3",
+                          f"--tls-cert={cert}", f"--tls-key={key}")
+        procs.append((proc, log))
         asyncio.run(aioquic_checks(port))
+        h1_checks(port, True, f'h3=":{port}"; ma=86400'.encode())
+        plain_port = free_ports()
+        procs.append(start(args.server, plain_port, root, os.path.join(work, "plain.log"), "--idle-timeout=2"))
+        h1_checks(plain_port, False)
+        # Slowloris: a head that never completes is dropped at the idle timeout.
+        t0 = time.monotonic()
+        data = h1_exchange(plain_port, b"GET / HTTP/1.1\r\nHost: localhost\r\nX-Slow: ", False, expect_close=True)
+        waited = time.monotonic() - t0
+        expect(data == b"" and 1.5 < waited < 6, f"partial head closed after {waited:.1f}s")
+        print(f"PASS idle timeout: partial head dropped after {waited:.1f}s")
         edge = None
         if args.edge == "auto":
             edge = next((p for p in interop_edge.DEFAULT_EDGE if os.path.exists(p)), None)
@@ -325,6 +524,7 @@ def main() -> int:
             edge = args.edge
         if edge:
             ok = interop_edge.run_edge(edge, port, pin, work, "edge", 120)
+            ok = edge_discovery(edge, port, pin, work) and ok
         if ok and args.h3spec_wsl != "none":
             ok = h3spec(args.h3spec_wsl, port)
         if ok:
@@ -333,10 +533,11 @@ def main() -> int:
         print(f"FAIL: {type(e).__name__}: {e}")
         ok = False
     finally:
-        if proc.poll() is None:
-            proc.kill()
-        proc.wait()
-        log.close()
+        for p, lg in procs:
+            if p.poll() is None:
+                p.kill()
+            p.wait()
+            lg.close()
         if args.keep or not ok:
             print(f"work directory: {work}")
         else:

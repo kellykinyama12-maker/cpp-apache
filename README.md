@@ -10,15 +10,43 @@ proxying, over HTTP/3 with an HTTPS/1.1 fallback. See [docs/PLAN.md](docs/PLAN.m
 | Sprint | Content | State |
 |---|---|---|
 | A | Config, PEM certificates, event loop, resolver, static files, HTTP/3 listener, access log, graceful stop | **Done**: aioquic, Edge and h3spec (85/85) pass |
-| B | HTTPS/1.1 over TCP with `Alt-Svc` | Next |
-| C | Reverse proxy | Planned |
+| B | HTTPS/1.1 and plain HTTP/1.1 over TCP, with `Alt-Svc` advertising HTTP/3 | **Done**: pipelining, keep-alive, framing and smuggling checks, Edge discovers h3 |
+| C | Reverse proxy | Next |
 | D | CGI/1.1 and FastCGI (php-cgi, php-fpm, any CGI program) | Planned |
 | E | Multicore, Linux build, NGINX benchmarks | Planned |
 
-Until sprint B, start the server with `--h3-only`; clients must reach it
-over QUIC directly (curl `--http3-only`, a browser forced onto QUIC, or a
-DNS HTTPS record). The proxy and CGI options are parsed but rejected at
-startup until their sprints land.
+The proxy and CGI options are parsed but rejected at startup until their
+sprints land.
+
+## Transports
+
+| Flags | TCP | UDP |
+|---|---|---|
+| (none) | HTTP/1.1 | |
+| `--https` | HTTPS/1.1 | |
+| `--http3` | HTTPS/1.1 with `Alt-Svc: h3=":PORT"` | HTTP/3 on the same port number |
+| `--h3-only` | | HTTP/3 |
+
+- **HTTP/1.1** runs on AWS-LC's libssl (TLS 1.2 and 1.3, ALPN `http/1.1`)
+  with the same certificate as HTTP/3. Connections are persistent, and
+  pipelined requests are answered in order.
+- **Request bodies** may be Content-Length or chunked, and are read only as
+  the handler asks for them. `Expect: 100-continue` is answered only then.
+  A body larger than `--max-body` gets 413, and an unread body closes the
+  connection rather than being parsed as the next request.
+- **Responses** are framed by Content-Length, chunked, or close (HTTP/1.0).
+- **Framing is strict** (RFC 9112 sections 6.3 and 11.2):
+  - Content-Length together with Transfer-Encoding, conflicting
+    Content-Lengths, obs-fold, whitespace before the colon, bare CR, and a
+    missing or repeated Host are all 400;
+  - codings other than `chunked` are 501.
+- **Idle timeout:** `--idle-timeout` (default 120 s) also ends slow heads
+  (slowloris).
+- **Browsers and Alt-Svc:** Chromium only follows `Alt-Svc` to QUIC when the
+  certificate chains to a publicly trusted root, so with a self-signed or
+  private-CA certificate Edge and Chrome stay on HTTPS/1.1. The interop test
+  checks that Edge finds the Alt-Svc, connects to the advertised UDP port
+  and stops only at that check.
 
 ## Static files
 
@@ -49,18 +77,24 @@ ctest --test-dir build\mingw-release
 
 Configure with `-DCA_INTEROP_PYTHON=..\cpp-quiche\build\interop-venv\Scripts\python.exe`
 (a Python with aioquic and cryptography) for the `interop` ctest entry,
-which runs `tools/interop.py`. It checks static semantics with aioquic, a
-page in headless Edge forced onto QUIC, h3spec in WSL, and graceful
-shutdown.
+which runs `tools/interop.py` against `--http3` and plain instances:
+- static semantics over HTTP/3 with aioquic;
+- HTTPS/1.1 and HTTP/1.1 checks: pipelining, keep-alive, HEAD, a 1 MB body,
+  ranges, HTTP/1.0, framing and smuggling rejections, `Expect`, and the idle
+  timeout;
+- headless Edge forced onto QUIC, then Edge discovering h3 through
+  `Alt-Svc`;
+- h3spec in WSL;
+- graceful shutdown.
 
 ## Run
 
 ```powershell
-# Development: self-signed certificate for localhost.
-build\mingw-release\cpp-apache.exe --h3-only --dev --root=C:\sites\example --port=8443
+# Development: self-signed certificate for localhost, HTTP/3 + HTTPS/1.1 on 8443.
+build\mingw-release\cpp-apache.exe --http3 --dev --root=C:\sites\example --port=8443
 
 # Production: PEM chain (leaf first) and unencrypted key (PKCS#8, EC or RSA).
-build\mingw-release\cpp-apache.exe --h3-only --root=C:\sites\example --address=0.0.0.0 --port=443 `
+build\mingw-release\cpp-apache.exe --http3 --root=C:\sites\example --address=0.0.0.0 --port=443 `
   --tls-cert=C:\certs\fullchain.pem --tls-key=C:\certs\privkey.pem --access-log=C:\logs\access.log
 ```
 
@@ -80,8 +114,11 @@ src/exchange.h     the transport/handler seam
 src/resolver.*     URL path -> document root (scripts, PATH_INFO, index, containment)
 src/static_handler.*  static file responses and streaming
 src/router.*       handler selection
+src/h1_parser.*    HTTP/1.1 request heads and chunked bodies
+src/h1_listener.*  HTTP/1.1 and HTTPS/1.1 over TCP (AWS-LC libssl)
 src/h3_listener.*  HTTP/3 on cpp-quiche
-src/server.*       TLS identity, event loop, signals
+src/tls_context.*  the TLS identity shared by both transports
+src/server.*       event loop, signals
 src/net.*, src/fsutil.*, src/pem.*, src/log.*, src/mime.*
 tests/             Catch2 unit tests
 tools/interop.py   aioquic, Edge and h3spec against the built server

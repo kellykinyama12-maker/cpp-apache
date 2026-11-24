@@ -16,6 +16,7 @@ if(NOT EXISTS "${CA_QUICHE_DIR}/CMakeLists.txt")
 endif()
 set(CQ_BUILD_TESTS OFF CACHE BOOL "" FORCE)
 set(CQ_BUILD_FUZZ OFF CACHE BOOL "" FORCE)
+set(CQ_AWSLC_LIBSSL ON CACHE BOOL "" FORCE)  # HTTPS/1.1 uses AWS-LC's libssl
 add_subdirectory("${CA_QUICHE_DIR}" cpp-quiche EXCLUDE_FROM_ALL)
 
 set(CA_WARNINGS
@@ -37,13 +38,19 @@ add_library(ca STATIC
   src/resolver.cpp
   src/static_handler.cpp
   src/router.cpp
+  src/h1_parser.cpp
+  src/h1_listener.cpp
   src/h3_listener.cpp
+  src/tls_context.cpp
   src/server.cpp
 )
 target_include_directories(ca PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
-target_link_libraries(ca PUBLIC cq::cq)
+target_link_libraries(ca PUBLIC cq::cq ssl crypto)
 if(WIN32)
   target_link_libraries(ca PUBLIC ws2_32)
+  # windows.h must not pull in wincrypt.h, whose X509_NAME and PKCS7_* macros
+  # break AWS-LC's headers.
+  target_compile_definitions(ca PUBLIC WIN32_LEAN_AND_MEAN NOCRYPT NOMINMAX)
 endif()
 target_compile_options(ca PRIVATE ${CA_WARNINGS})
 
@@ -65,6 +72,7 @@ if(CA_BUILD_TESTS)
   add_subdirectory("${CA_CATCH2_DIR}" third_party/catch2 EXCLUDE_FROM_ALL SYSTEM)
   add_executable(ca_tests
     tests/test_config.cpp
+    tests/test_h1.cpp
     tests/test_http.cpp
     tests/test_static.cpp
   )
