@@ -164,6 +164,59 @@ std::string address_text(const sockaddr_storage& a) {
   return buf;
 }
 
+std::expected<std::vector<Address>, std::string> resolve_tcp(const std::string& host, uint16_t port) {
+  addrinfo hints{};
+  hints.ai_family = AF_UNSPEC;
+  hints.ai_socktype = SOCK_STREAM;
+  hints.ai_flags = AI_NUMERICSERV;
+  addrinfo* res = nullptr;
+  const std::string port_text = std::to_string(port);
+  if (const int rc = getaddrinfo(host.c_str(), port_text.c_str(), &hints, &res); rc != 0 || !res) {
+#ifdef _WIN32
+    return std::unexpected("cannot resolve " + host + ": " + error_text(rc));
+#else
+    return std::unexpected("cannot resolve " + host + ": " + gai_strerror(rc));
+#endif
+  }
+  std::vector<Address> out;
+  for (const addrinfo* ai = res; ai; ai = ai->ai_next) {
+    if (ai->ai_addrlen > sizeof(sockaddr_storage)) continue;
+    Address a;
+    std::memcpy(&a.storage, ai->ai_addr, ai->ai_addrlen);
+    a.len = static_cast<socklen_type>(ai->ai_addrlen);
+    out.push_back(a);
+  }
+  freeaddrinfo(res);
+  if (out.empty()) return std::unexpected("no address for " + host);
+  return out;
+}
+
+std::expected<Socket, int> connect_tcp(const Address& to, bool& connected) {
+  connected = false;
+  Socket s(socket(to.storage.ss_family, SOCK_STREAM, IPPROTO_TCP));
+  if (!s.valid() || !set_nonblocking(s.get())) return std::unexpected(last_error());
+  int on = 1;
+  setsockopt(s.get(), IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&on), sizeof(on));
+  if (::connect(s.get(), reinterpret_cast<const sockaddr*>(&to.storage), to.len) == 0) {
+    connected = true;
+    return s;
+  }
+  const int err = last_error();
+#ifdef _WIN32
+  if (err == WSAEWOULDBLOCK) return s;
+#else
+  if (err == EINPROGRESS) return s;
+#endif
+  return std::unexpected(err);
+}
+
+int socket_error(socket_t s) noexcept {
+  int err = 0;
+  socklen_type len = sizeof(err);
+  if (getsockopt(s, SOL_SOCKET, SO_ERROR, reinterpret_cast<char*>(&err), &len) != 0) return last_error();
+  return err;
+}
+
 int poll(pollfd_t* fds, size_t n, int timeout_ms) noexcept {
 #ifdef _WIN32
   return WSAPoll(fds, static_cast<ULONG>(n), timeout_ms);

@@ -17,6 +17,7 @@
 #include "cq/time.h"
 #include "log.h"
 #include "net.h"
+#include "router.h"
 #include "tls_context.h"
 
 namespace ca {
@@ -24,7 +25,7 @@ namespace ca {
 class H1Listener {
  public:
   // `tls` is null for plain HTTP.
-  H1Listener(const Config& config, const TlsContext* tls, AccessLog& access_log);
+  H1Listener(const Config& config, const TlsContext* tls, AccessLog& access_log, Services& services);
   ~H1Listener();
   std::expected<void, std::string> open();
 
@@ -34,6 +35,8 @@ class H1Listener {
   // Handles the results for the entries add_pollfds() added.
   void on_poll(const std::vector<net::pollfd_t>& fds, cq::Instant now);
   void on_tick(cq::Instant now);
+  // Resumes the handlers that called Exchange::wake().
+  void run_woken(cq::Instant now);
   void begin_shutdown(cq::Instant now);
   size_t connections() const noexcept { return conns_.size(); }
 
@@ -44,10 +47,12 @@ class H1Listener {
   const Config& config_;
   const TlsContext* tls_;
   AccessLog& access_log_;
+  Services& services_;
   net::Socket listener_;
   std::list<std::unique_ptr<Conn>> conns_;
   size_t poll_base_ = 0;
   std::vector<Conn*> polled_;
+  std::vector<Conn*> woken_;
   bool stopping_ = false;
 };
 

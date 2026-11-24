@@ -10,6 +10,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <vector>
 
 #include "http.h"
 
@@ -43,6 +44,35 @@ struct H1ParseResult {
 };
 
 H1ParseResult parse_request_head(std::string_view in, const H1Limits& limits = {});
+
+// An upstream's response head. Framing follows RFC 9112 section 6.3, except
+// that Transfer-Encoding with Content-Length, conflicting lengths and other
+// ambiguities are errors (the proxy answers 502) rather than resolved.
+struct H1ResponseHead {
+  enum class Body : uint8_t { None, Length, Chunked, Close };
+  int status = 0;
+  int minor = 1;
+  Headers headers;
+  Body body = Body::None;
+  std::optional<uint64_t> content_length;
+  bool keep_alive = true;  // the connection may be reused after the body
+};
+
+struct H1ResponseResult {
+  enum class Status : uint8_t { Incomplete, Done, Error };
+  Status status = Status::Incomplete;
+  size_t consumed = 0;
+  H1ResponseHead head;
+};
+
+// `head_request`: the request was HEAD, so no body follows.
+H1ResponseResult parse_response_head(std::string_view in, bool head_request,
+                                     const H1Limits& limits = {64 * 1024, 0, 256});
+
+// A token (RFC 9110 section 5.6.2), as field names must be.
+bool is_field_name(std::string_view s);
+// The lower-cased options of every Connection field.
+std::vector<std::string> connection_options(const Headers& headers);
 
 // Incremental chunked decoder (RFC 9112 section 7.1). Trailer fields are
 // read and discarded.

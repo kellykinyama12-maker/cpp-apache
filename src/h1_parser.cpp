@@ -49,7 +49,102 @@ std::vector<std::string> list_members(std::string_view v) {
   return out;
 }
 
+// Splits a head at its first empty line into `lines` (without the empty
+// line); `end` is the offset just past it. 0: done, -1: incomplete, else an
+// HTTP status for the error.
+int collect_lines(std::string_view in, size_t pos, size_t max_head, std::vector<std::string_view>& lines,
+                  size_t& end) {
+  end = std::string_view::npos;
+  size_t line_start = pos;
+  for (size_t i = pos; i < in.size(); ++i) {
+    if (i - pos > max_head) return 431;
+    const char c = in[i];
+    if (c == '\r') {
+      if (i + 1 >= in.size()) break;
+      if (in[i + 1] != '\n') return 400;  // bare CR
+      continue;
+    }
+    if (c != '\n') continue;
+    std::string_view line = in.substr(line_start, i - line_start);
+    if (line.ends_with('\r')) line.remove_suffix(1);
+    line_start = i + 1;
+    if (line.empty()) {
+      end = i + 1;
+      return 0;
+    }
+    lines.push_back(line);
+  }
+  if (in.size() - pos > max_head) return 431;
+  return -1;
+}
+
+// Field lines after the start line. 0 or an HTTP status for the error.
+int parse_fields(const std::vector<std::string_view>& lines, size_t max_fields, Headers& headers) {
+  if (lines.size() - 1 > max_fields) return 431;
+  for (size_t i = 1; i < lines.size(); ++i) {
+    const std::string_view line = lines[i];
+    if (line.front() == ' ' || line.front() == '\t') return 400;  // obs-fold
+    const size_t colon = line.find(':');
+    if (colon == std::string_view::npos) return 400;
+    const std::string_view name = line.substr(0, colon);
+    if (!is_token(name)) return 400;  // includes whitespace before the colon
+    const std::string_view value = trim_ows(line.substr(colon + 1));
+    for (unsigned char c : value) {
+      if ((c < 0x20 && c != '\t') || c == 0x7f) return 400;
+    }
+    headers.add(name, value);
+  }
+  return 0;
+}
+
+// Content-Length values, which must agree. 0 or 400.
+int content_length(const std::vector<std::string_view>& values, std::optional<uint64_t>& length) {
+  for (auto v : values) {
+    const auto members = list_members(v);
+    if (members.empty()) return 400;
+    for (const auto& m : members) {
+      if (m.size() > 18) return 400;
+      uint64_t n = 0;
+      for (char c : m) {
+        if (c < '0' || c > '9') return 400;
+        n = n * 10 + static_cast<uint64_t>(c - '0');
+      }
+      if (length && *length != n) return 400;
+      length = n;
+    }
+  }
+  return 0;
+}
+
+// Transfer-Encoding codings, in order.
+std::vector<std::string> codings(const std::vector<std::string_view>& values) {
+  std::vector<std::string> out;
+  for (auto v : values) {
+    for (auto& m : list_members(v)) out.push_back(std::move(m));
+  }
+  return out;
+}
+
+bool connection_has(const Headers& headers, std::string_view option) {
+  for (auto v : headers.get_all("connection")) {
+    for (const auto& m : list_members(v)) {
+      if (m == option) return true;
+    }
+  }
+  return false;
+}
+
 }  // namespace
+
+bool is_field_name(std::string_view s) { return is_token(s); }
+
+std::vector<std::string> connection_options(const Headers& headers) {
+  std::vector<std::string> out;
+  for (auto v : headers.get_all("connection")) {
+    for (auto& m : list_members(v)) out.push_back(std::move(m));
+  }
+  return out;
+}
 
 H1ParseResult parse_request_head(std::string_view in, const H1Limits& limits) {
   // Empty lines before the request line are ignored (RFC 9112 section 2.2).
@@ -63,28 +158,9 @@ H1ParseResult parse_request_head(std::string_view in, const H1Limits& limits) {
   }
   // The head ends at the first empty line.
   std::vector<std::string_view> lines;
-  size_t end = std::string_view::npos;
-  size_t line_start = pos;
-  for (size_t i = pos; i < in.size(); ++i) {
-    if (i - pos > limits.max_head) return error(431);
-    const char c = in[i];
-    if (c == '\r') {
-      if (i + 1 >= in.size()) break;
-      if (in[i + 1] != '\n') return error(400);  // bare CR
-      continue;
-    }
-    if (c != '\n') continue;
-    std::string_view line = in.substr(line_start, i - line_start);
-    if (line.ends_with('\r')) line.remove_suffix(1);
-    line_start = i + 1;
-    if (line.empty()) {
-      end = i + 1;
-      break;
-    }
-    lines.push_back(line);
-  }
-  if (end == std::string_view::npos) {
-    if (in.size() - pos > limits.max_head) return error(431);
+  size_t end = 0;
+  if (const int rc = collect_lines(in, pos, limits.max_head, lines, end); rc != 0) {
+    if (rc > 0) return error(rc);
     // A request line longer than the target limit cannot be valid.
     if (lines.empty() && in.size() - pos > limits.max_target + 64 && in.find('\n', pos) == std::string_view::npos)
       return error(414);
@@ -117,20 +193,7 @@ H1ParseResult parse_request_head(std::string_view in, const H1Limits& limits) {
   h.minor = version[7] - '0';
 
   // Fields.
-  if (lines.size() - 1 > limits.max_fields) return error(431);
-  for (size_t i = 1; i < lines.size(); ++i) {
-    const std::string_view line = lines[i];
-    if (line.front() == ' ' || line.front() == '\t') return error(400);  // obs-fold
-    const size_t colon = line.find(':');
-    if (colon == std::string_view::npos) return error(400);
-    const std::string_view name = line.substr(0, colon);
-    if (!is_token(name)) return error(400);  // includes whitespace before the colon
-    const std::string_view value = trim_ows(line.substr(colon + 1));
-    for (unsigned char c : value) {
-      if ((c < 0x20 && c != '\t') || c == 0x7f) return error(400);
-    }
-    h.headers.add(name, value);
-  }
+  if (const int rc = parse_fields(lines, limits.max_fields, h.headers); rc != 0) return error(rc);
 
   // Target: origin-form, or absolute-form reduced to it (RFC 9112 section 3.2).
   std::string_view authority;
@@ -159,43 +222,81 @@ H1ParseResult parse_request_head(std::string_view in, const H1Limits& limits) {
   if (!te.empty()) {
     if (!cl.empty()) return error(400);  // never trust both
     if (h.minor == 0) return error(400);
-    std::vector<std::string> codings;
-    for (auto v : te) {
-      for (auto& m : list_members(v)) codings.push_back(std::move(m));
-    }
+    const auto te_codings = codings(te);
     // Only "chunked" is supported, and it must be the final (only) coding.
-    if (codings.size() != 1 || codings[0] != "chunked") return error(codings.empty() ? 400 : 501);
+    if (te_codings.size() != 1 || te_codings[0] != "chunked") return error(te_codings.empty() ? 400 : 501);
     h.chunked = true;
   } else if (!cl.empty()) {
-    std::optional<uint64_t> length;
-    for (auto v : cl) {
-      for (const auto& m : list_members(v)) {
-        if (m.empty() || m.size() > 18) return error(400);
-        uint64_t n = 0;
-        for (char c : m) {
-          if (c < '0' || c > '9') return error(400);
-          n = n * 10 + static_cast<uint64_t>(c - '0');
-        }
-        if (length && *length != n) return error(400);
-        length = n;
-      }
-    }
-    if (!length) return error(400);
-    h.content_length = length;
+    if (const int rc = content_length(cl, h.content_length); rc != 0) return error(rc);
   }
 
   // Persistence (RFC 9112 section 9.3).
-  bool close = false, keep = false;
-  for (auto v : h.headers.get_all("connection")) {
-    for (const auto& m : list_members(v)) {
-      close = close || m == "close";
-      keep = keep || m == "keep-alive";
-    }
-  }
+  const bool close = connection_has(h.headers, "close");
+  const bool keep = connection_has(h.headers, "keep-alive");
   h.keep_alive = close ? false : (h.minor >= 1 || keep);
   if (auto expect = h.headers.get("expect")) {
     if (!iequals(trim_ows(*expect), "100-continue")) return error(417);
     h.expect_continue = h.minor >= 1;
+  }
+  return r;
+}
+
+H1ResponseResult parse_response_head(std::string_view in, bool head_request, const H1Limits& limits) {
+  H1ResponseResult r;
+  auto fail = [] {
+    H1ResponseResult e;
+    e.status = H1ResponseResult::Status::Error;
+    return e;
+  };
+  std::vector<std::string_view> lines;
+  size_t end = 0;
+  if (const int rc = collect_lines(in, 0, limits.max_head, lines, end); rc != 0) {
+    if (rc > 0) return fail();
+    return r;
+  }
+  if (lines.empty()) return fail();
+  // status-line = HTTP-version SP status-code SP [ reason-phrase ]
+  const std::string_view sl = lines.front();
+  if (sl.size() < 12 || !sl.starts_with("HTTP/1.") || sl[7] < '0' || sl[7] > '9' || sl[8] != ' ') return fail();
+  int status = 0;
+  for (size_t i = 9; i < 12; ++i) {
+    if (sl[i] < '0' || sl[i] > '9') return fail();
+    status = status * 10 + (sl[i] - '0');
+  }
+  if (status < 100 || (sl.size() > 12 && sl[12] != ' ')) return fail();
+  H1ResponseHead& h = r.head;
+  h.status = status;
+  h.minor = sl[7] - '0';
+  if (parse_fields(lines, limits.max_fields, h.headers) != 0) return fail();
+  r.status = H1ResponseResult::Status::Done;
+  r.consumed = end;
+  h.keep_alive = !connection_has(h.headers, "close") && (h.minor >= 1 || connection_has(h.headers, "keep-alive"));
+
+  // Body length (RFC 9112 section 6.3). An upstream sending both
+  // Transfer-Encoding and Content-Length, or disagreeing lengths, is not
+  // trusted at all: either could be what a later hop believes.
+  const auto te = h.headers.get_all("transfer-encoding");
+  const auto cl = h.headers.get_all("content-length");
+  if (!te.empty() && !cl.empty()) return fail();
+  if (content_length(cl, h.content_length) != 0) return fail();
+  if (head_request || status < 200 || status == 204 || status == 304) {
+    h.body = H1ResponseHead::Body::None;
+  } else if (!te.empty()) {
+    const auto te_codings = codings(te);
+    if (te_codings.empty()) return fail();
+    if (te_codings.back() == "chunked" && te_codings.size() == 1) {
+      h.body = H1ResponseHead::Body::Chunked;
+    } else {
+      // Another coding (which this proxy cannot undo) or chunked not last:
+      // the body ends at close.
+      h.body = H1ResponseHead::Body::Close;
+      h.keep_alive = false;
+    }
+  } else if (h.content_length) {
+    h.body = H1ResponseHead::Body::Length;
+  } else {
+    h.body = H1ResponseHead::Body::Close;
+    h.keep_alive = false;
   }
   return r;
 }

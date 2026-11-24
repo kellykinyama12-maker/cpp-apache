@@ -43,6 +43,21 @@ class H1Listener::Conn {
     handler_.reset();
     ex_.reset();
     if (ssl_) SSL_free(ssl_);
+    if (woken_) std::erase(l_.woken_, this);
+  }
+
+  // Exchange::wake(): process this connection after the poll.
+  void wake() {
+    if (woken_ || phase_ == Phase::Closed) return;
+    woken_ = true;
+    l_.woken_.push_back(this);
+  }
+
+  void run_woken(cq::Instant now) {
+    woken_ = false;
+    if (phase_ != Phase::Request) return;
+    process(now);
+    if (phase_ != Phase::Closed) flush(now);
   }
 
   short events() const {
@@ -67,9 +82,15 @@ class H1Listener::Conn {
 
   void tick(cq::Instant now) {
     if (phase_ == Phase::Closed) return;
-    // Idle keep-alive, slow handshakes and heads (slowloris), and stalled
-    // requests all end at the idle timeout.
-    if (now - last_activity_ > std::chrono::seconds(l_.config_.idle_timeout_seconds)) {
+    // Idle keep-alive, slow handshakes and heads (slowloris), and clients
+    // that stop sending a body or reading the response all end at the idle
+    // timeout. A request waiting on its handler (an upstream) does not: the
+    // handler has its own limits.
+    const bool waiting_on_handler =
+        phase_ == Phase::Request && out_off_ == out_.size() && (body_done_ || in_off_ < in_.size());
+    if (waiting_on_handler) {
+      last_activity_ = now;
+    } else if (now - last_activity_ > std::chrono::seconds(l_.config_.idle_timeout_seconds)) {
       close_now();
       return;
     }
@@ -201,6 +222,7 @@ class H1Listener::Conn {
   size_t in_off_ = 0, out_off_ = 0;
   bool peer_eof_ = false;
   bool want_write_ = false;
+  bool woken_ = false;
   uint64_t requests_ = 0;
 
   // The current request.
@@ -352,6 +374,7 @@ class H1Listener::Conn::Ex : public Exchange {
     c_.framing_ = Framing::None;
   }
   bool cancelled() const override { return c_.cancelled_; }
+  void wake() override { c_.wake(); }
 
  private:
   Conn& c_;
@@ -390,7 +413,7 @@ void H1Listener::Conn::start_request(H1Head head) {
     close_after_ = true;  // the body is never read
     handler_ = error_handler(*ex_, 413);
   } else {
-    handler_ = route(l_.config_, *ex_);
+    handler_ = route(l_.config_, l_.services_, *ex_);
   }
   phase_ = Phase::Request;
 }
@@ -489,8 +512,8 @@ void H1Listener::Conn::process(cq::Instant now) {
   }
 }
 
-H1Listener::H1Listener(const Config& config, const TlsContext* tls, AccessLog& access_log)
-    : config_(config), tls_(tls), access_log_(access_log) {}
+H1Listener::H1Listener(const Config& config, const TlsContext* tls, AccessLog& access_log, Services& services)
+    : config_(config), tls_(tls), access_log_(access_log), services_(services) {}
 
 H1Listener::~H1Listener() = default;
 
@@ -558,6 +581,15 @@ void H1Listener::on_poll(const std::vector<net::pollfd_t>& fds, cq::Instant now)
 
 void H1Listener::on_tick(cq::Instant now) {
   for (auto& c : conns_) c->tick(now);
+  conns_.remove_if([](const std::unique_ptr<Conn>& c) { return c->closed(); });
+}
+
+void H1Listener::run_woken(cq::Instant now) {
+  if (woken_.empty()) return;
+  // Processing may wake connections again; those run next time.
+  std::vector<Conn*> batch;
+  batch.swap(woken_);
+  for (Conn* c : batch) c->run_woken(now);
   conns_.remove_if([](const std::unique_ptr<Conn>& c) { return c->closed(); });
 }
 

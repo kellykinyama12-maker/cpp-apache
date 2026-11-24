@@ -10,7 +10,9 @@
 #include "h3_listener.h"
 #include "log.h"
 #include "net.h"
+#include "reactor.h"
 #include "tls_context.h"
+#include "upstream.h"
 
 namespace ca {
 
@@ -24,10 +26,20 @@ extern "C" void on_stop_signal(int) { g_stop = 1; }
 void request_stop() noexcept { g_stop = 1; }
 
 int run_server(const Config& config) {
-  if (!config.proxy_routes.empty() || !config.scripts.empty() || !config.cgi_dirs.empty() ||
-      config.front_controller) {
-    log_error("--proxy, CGI and FastCGI are not available yet (sprints C and D)");
+  if (!config.scripts.empty() || !config.cgi_dirs.empty() || config.front_controller) {
+    log_error("CGI and FastCGI are not available yet (sprint D)");
     return 2;
+  }
+  Reactor reactor;
+  UpstreamPool upstreams(config);
+  Services services;
+  if (!config.proxy_routes.empty()) {
+    if (auto r = upstreams.resolve(); !r) {
+      log_error("{}", r.error());
+      return 2;
+    }
+    services.reactor = &reactor;
+    services.upstreams = &upstreams;
   }
   std::optional<Identity> identity;
   std::optional<cq::tls::ServerConfig> quic;
@@ -61,14 +73,14 @@ int run_server(const Config& config) {
   std::unique_ptr<H3Listener> h3;
   std::unique_ptr<H1Listener> h1;
   if (config.h3) {
-    h3 = std::make_unique<H3Listener>(config, *quic, access_log);
+    h3 = std::make_unique<H3Listener>(config, *quic, access_log, services);
     if (auto r = h3->open(); !r) {
       log_error("{}", r.error());
       return 1;
     }
   }
   if (config.h1) {
-    h1 = std::make_unique<H1Listener>(config, tcp_tls ? &*tcp_tls : nullptr, access_log);
+    h1 = std::make_unique<H1Listener>(config, tcp_tls ? &*tcp_tls : nullptr, access_log, services);
     if (auto r = h1->open(); !r) {
       log_error("{}", r.error());
       return 1;
@@ -105,14 +117,19 @@ int run_server(const Config& config) {
     }
     if (h3) h3->on_tick(now);
     if (h1) h1->on_tick(now);
+    reactor.on_tick(now);
+    upstreams.on_tick(now);
+    if (h3) h3->run_woken(now);
+    if (h1) h1->run_woken(now);
 
     auto wait = std::chrono::milliseconds(100);
-    if (h3) {
-      if (auto t = h3->next_timeout()) {
-        const auto until = std::chrono::ceil<std::chrono::milliseconds>(*t - Clock::now());
-        wait = std::clamp(until, std::chrono::milliseconds(0), wait);
-      }
-    }
+    auto clamp_to = [&](std::optional<cq::Instant> t) {
+      if (!t) return;
+      const auto until = std::chrono::ceil<std::chrono::milliseconds>(*t - Clock::now());
+      wait = std::clamp(until, std::chrono::milliseconds(0), wait);
+    };
+    if (h3) clamp_to(h3->next_timeout());
+    clamp_to(reactor.next_deadline());
     fds.clear();
     if (h3) {
       net::pollfd_t p{};
@@ -121,12 +138,16 @@ int run_server(const Config& config) {
       fds.push_back(p);
     }
     if (h1) h1->add_pollfds(fds);
+    reactor.add_pollfds(fds);
     if (fds.empty()) return 0;
     const int ready = net::poll(fds.data(), fds.size(), static_cast<int>(wait.count()));
     if (ready <= 0) continue;
     const cq::Instant after = Clock::now();
     if (h3 && (fds[0].revents & (POLLIN | POLLERR))) h3->on_readable(after);
     if (h1) h1->on_poll(fds, after);
+    reactor.on_poll(fds);
+    if (h3) h3->run_woken(after);
+    if (h1) h1->run_woken(after);
   }
 }
 

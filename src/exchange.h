@@ -43,6 +43,9 @@ class Exchange {
   virtual void abort() = 0;
   // The client went away or reset the request.
   virtual bool cancelled() const = 0;
+  // Resumes the handler from the loop soon, e.g. when a socket it owns
+  // becomes ready. Safe to call more than once.
+  virtual void wake() = 0;
 
   // For the access log.
   int status() const noexcept { return status_; }

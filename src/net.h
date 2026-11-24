@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <expected>
 #include <string>
+#include <vector>
 
 #ifdef _WIN32
 #include <winsock2.h>
@@ -71,6 +72,19 @@ std::expected<Socket, std::string> bind_udp(const std::string& address, uint16_t
 std::expected<Socket, std::string> listen_tcp(const std::string& address, uint16_t port, int backlog = 512);
 // "1.2.3.4" / "::1" without the port.
 std::string address_text(const sockaddr_storage& a);
+
+struct Address {
+  sockaddr_storage storage{};
+  socklen_type len = 0;
+};
+// Every address of `host` (blocking; used at startup).
+std::expected<std::vector<Address>, std::string> resolve_tcp(const std::string& host, uint16_t port);
+// A non-blocking TCP connect (TCP_NODELAY). `connected` is set when it
+// completed at once; otherwise the socket becomes writable (or reports an
+// error) when it does. The error is a socket error code.
+std::expected<Socket, int> connect_tcp(const Address& to, bool& connected);
+// SO_ERROR.
+int socket_error(socket_t s) noexcept;
 int poll(pollfd_t* fds, size_t n, int timeout_ms) noexcept;
 
 }  // namespace ca::net

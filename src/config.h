@@ -55,6 +55,7 @@ struct Config {
   int idle_timeout_seconds = 120;
   uint64_t max_body = 10 * 1024 * 1024;
   std::vector<ProxyRoute> proxy_routes;  // longest prefix first
+  int proxy_timeout_seconds = 60;        // upstream connect, then inactivity
   std::vector<ScriptMapping> scripts;    // by extension
   std::vector<std::string> cgi_dirs;     // URL prefixes ("/cgi-bin/") whose files are CGI programs
   std::optional<std::string> front_controller;  // e.g. "/index.php"

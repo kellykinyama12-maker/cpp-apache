@@ -44,7 +44,7 @@ constexpr std::string_view kValueOptions[] = {
     "address", "port", "root", "server-name", "tls-cert", "tls-key", "advertise-h3", "idle-timeout",
     "max-body", "proxy", "spa-fallback", "access-log", "grace-seconds", "max-requests", "directory-index",
     "workers", "alt-svc-max-age", "php-cgi", "php-fpm", "front-controller", "cgi", "cgi-dir", "fastcgi",
-    "cgi-timeout",
+    "cgi-timeout", "proxy-timeout",
 };
 // Options that may be given more than once.
 constexpr std::string_view kRepeatable[] = {"proxy", "cgi", "cgi-dir", "fastcgi"};
@@ -220,7 +220,9 @@ std::expected<Config, std::string> parse_args(std::span<const std::string_view> 
   if (auto e = number("max-body", c.max_body)) return std::unexpected(*e);
   if (auto e = number("grace-seconds", c.grace_seconds)) return std::unexpected(*e);
   if (auto e = number("max-requests", c.max_requests)) return std::unexpected(*e);
-  if (c.idle_timeout_seconds <= 0 || c.grace_seconds < 0) return std::unexpected("timeouts must be positive");
+  if (auto e = number("proxy-timeout", c.proxy_timeout_seconds)) return std::unexpected(*e);
+  if (c.idle_timeout_seconds <= 0 || c.grace_seconds < 0 || c.proxy_timeout_seconds <= 0)
+    return std::unexpected("timeouts must be positive");
   if (auto it = values.find("workers"); it != values.end() && it->second != "1") {
     return std::unexpected("--workers: only 1 worker is supported so far");
   }
@@ -322,6 +324,7 @@ std::string usage() {
   --directory-index=a,b      default index.html
   --spa | --spa-fallback=/index.html   serve this for extensionless misses
   --proxy=/prefix=http://host:port[,http://host2:port]   (repeatable)
+  --proxy-timeout=SECONDS    upstream connect and inactivity limit (default 60)
   --php-cgi=PATH             run .php through CGI with this php-cgi
   --php-fpm=HOST:PORT        run .php through FastCGI (php-fpm)
   --cgi=.ext=PROGRAM         CGI mapping (repeatable; empty PROGRAM runs the script)

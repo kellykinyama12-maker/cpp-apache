@@ -41,11 +41,14 @@ struct H3Listener::Session {
   std::map<uint64_t, Stream> streams;
   uint64_t request_count = 0;
   std::optional<Instant> drained_at;
+  std::weak_ptr<Session> self;
+  bool woken = false;
 };
 
 class H3Listener::H3Exchange : public Exchange {
  public:
-  H3Exchange(Session& s, uint64_t id, const Config& config) : s_(s), id_(id), config_(config) {}
+  H3Exchange(H3Listener& l, Session& s, uint64_t id, const Config& config)
+      : l_(l), s_(s), id_(id), config_(config) {}
 
   Result<size_t> read_body(MutBytes out) override {
     if (cancelled_) return std::unexpected(Error::StreamReset);
@@ -84,18 +87,25 @@ class H3Listener::H3Exchange : public Exchange {
     (void)s_.conn.stream_stop_sending(id_, cq::h3::code::kInternalError);
   }
   bool cancelled() const override { return cancelled_ || s_.conn.closed(); }
+  void wake() override {
+    if (s_.woken) return;
+    s_.woken = true;
+    l_.woken_.push_back(s_.self);
+  }
 
   bool finished_ = false;
   bool cancelled_ = false;
 
  private:
+  H3Listener& l_;
   Session& s_;
   uint64_t id_;
   const Config& config_;
 };
 
-H3Listener::H3Listener(const Config& config, const cq::tls::ServerConfig& tls, AccessLog& access_log)
-    : config_(config), tls_(tls), access_log_(access_log) {
+H3Listener::H3Listener(const Config& config, const cq::tls::ServerConfig& tls, AccessLog& access_log,
+                       Services& services)
+    : config_(config), tls_(tls), access_log_(access_log), services_(services) {
   params_.initial_max_data = 16 << 20;
   params_.initial_max_stream_data_bidi_local = 1 << 20;
   params_.initial_max_stream_data_bidi_remote = 1 << 20;
@@ -184,14 +194,15 @@ std::shared_ptr<H3Listener::Session> H3Listener::accept(const cq::wire::Header& 
     return nullptr;
   }
   auto s = std::make_shared<Session>(Session{std::move(*conn), from, from_len, net::address_text(from), {}, nullptr,
-                                             {}, 0, std::nullopt});
+                                             {}, 0, std::nullopt, {}, false});
+  s->self = s;
   s->cids = {cid_key(scid), cid_key(h.dcid.bytes())};
   for (const auto& k : s->cids) sessions_[k] = s;
   return s;
 }
 
 void H3Listener::start_request(Session& s, cq::h3::Event& ev) {
-  auto ex = std::make_unique<H3Exchange>(s, ev.stream_id, config_);
+  auto ex = std::make_unique<H3Exchange>(*this, s, ev.stream_id, config_);
   Request& r = ex->request();
   r.protocol = "HTTP/3";
   r.peer = s.peer_text;
@@ -211,7 +222,7 @@ void H3Listener::start_request(Session& s, cq::h3::Event& ev) {
     r.query = std::move(t->query);
   }
   Stream st;
-  st.handler = route(config_, *ex);
+  st.handler = route(config_, services_, *ex);
   st.ex = std::move(ex);
   s.streams.emplace(ev.stream_id, std::move(st));
 }
@@ -310,6 +321,20 @@ void H3Listener::on_tick(Instant now) {
       serve(*s, now);
       flush(s, now);
     }
+  }
+}
+
+void H3Listener::run_woken(Instant now) {
+  if (woken_.empty()) return;
+  std::vector<std::weak_ptr<Session>> batch;
+  batch.swap(woken_);
+  for (const auto& w : batch) {
+    auto s = w.lock();
+    if (!s) continue;
+    s->woken = false;
+    if (s->conn.closed()) continue;
+    serve(*s, now);
+    flush(s, now);
   }
 }
 

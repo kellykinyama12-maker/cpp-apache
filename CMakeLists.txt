@@ -38,6 +38,9 @@ add_library(ca STATIC
   src/resolver.cpp
   src/static_handler.cpp
   src/router.cpp
+  src/reactor.cpp
+  src/upstream.cpp
+  src/proxy_handler.cpp
   src/h1_parser.cpp
   src/h1_listener.cpp
   src/h3_listener.cpp
@@ -74,6 +77,7 @@ if(CA_BUILD_TESTS)
     tests/test_config.cpp
     tests/test_h1.cpp
     tests/test_http.cpp
+    tests/test_proxy.cpp
     tests/test_static.cpp
   )
   target_link_libraries(ca_tests PRIVATE ca Catch2::Catch2WithMain)

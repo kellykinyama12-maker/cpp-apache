@@ -2,6 +2,7 @@
 
 #include <format>
 
+#include "proxy_handler.h"
 #include "resolver.h"
 #include "static_handler.h"
 
@@ -50,10 +51,13 @@ class FixedHandler : public Handler {
 
 std::unique_ptr<Handler> error_handler(Exchange& ex, int status) { return std::make_unique<FixedHandler>(ex, status); }
 
-std::unique_ptr<Handler> route(const Config& config, Exchange& ex) {
+std::unique_ptr<Handler> route(const Config& config, Services& services, Exchange& ex) {
   const Request& r = ex.request();
   // Transports leave `path` empty for a target they could not parse.
   if (r.path.empty()) return error_handler(ex, 400);
+  if (services.reactor && services.upstreams) {
+    if (const ProxyRoute* p = match_proxy_route(config, r.path)) return make_proxy_handler(config, services, ex, *p);
+  }
   Resolution res = resolve(config, r.path, r.raw_path, r.query);
   return std::make_unique<StaticHandler>(config, ex, std::move(res));
 }

@@ -88,6 +88,7 @@ class FakeExchange : public Exchange {
   }
   void abort() override { aborted = true; }
   bool cancelled() const override { return false; }
+  void wake() override {}
 
   Headers head;
   std::vector<uint8_t> body;

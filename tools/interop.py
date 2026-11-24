@@ -14,6 +14,12 @@ key (exercising --tls-cert/--tls-key) and a temporary document root, then:
   edge      headless Microsoft Edge forced onto QUIC loads a page served by
             cpp-apache that checks content, HEAD, a range and 304s
             (helpers from cpp-quiche/tools/interop_edge.py).
+  proxy     a Python HTTP/1.1 upstream behind --proxy, over HTTP/3, HTTPS/1.1
+            and HTTP/1.1: forwarded and dropped fields, cookie crumbs, a 3 MB
+            upload, chunked uploads, a 5 MB chunked download, a slow stream,
+            parallel requests, upstream connection reuse, segment-bounded
+            prefixes, dot segments, a dead upstream (502) and a client that
+            leaves mid-response.
   h3spec    the HTTP/3 and QUIC conformance suite, run in WSL.
 
 Needs a Python with aioquic and cryptography (cpp-quiche's
@@ -462,6 +468,244 @@ def h3spec(distro: str, port: int) -> bool:
     return True
 
 
+class Upstream:
+    """A threaded HTTP/1.1 keep-alive upstream for the proxy checks."""
+
+    BIG = 5 * 1000 * 1000
+
+    def __init__(self):
+        import hashlib
+        import http.server
+        import json
+        import threading
+        outer = self
+        self.peers = []          # client (proxy) port of every request
+        self.broken = 0          # responses the proxy stopped reading
+        self.lock = threading.Lock()
+
+        class H(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *a):
+                pass
+
+            def body(self) -> bytes:
+                if self.headers.get("transfer-encoding", "").lower() == "chunked":
+                    out = b""
+                    while True:
+                        n = int(self.rfile.readline().split(b";")[0], 16)
+                        out += self.rfile.read(n)
+                        self.rfile.readline()
+                        if n == 0:
+                            return out
+                return self.rfile.read(int(self.headers.get("content-length", "0")))
+
+            def send(self, status, data: bytes, ctype="application/octet-stream", extra=()):
+                self.send_response(status)
+                self.send_header("content-type", ctype)
+                self.send_header("content-length", str(len(data)))
+                self.send_header("connection", "x-hop")
+                self.send_header("x-hop", "must not be forwarded")
+                for k, v in extra:
+                    self.send_header(k, v)
+                self.end_headers()
+                if self.command != "HEAD":
+                    self.wfile.write(data)
+
+            def handle_one(self):
+                with outer.lock:
+                    outer.peers.append(self.client_address[1])
+                body = self.body()
+                if self.path.startswith("/api/echo"):
+                    info = {"method": self.command, "path": self.path,
+                            "headers": [[k.lower(), v] for k, v in self.headers.items()], "body": len(body)}
+                    self.send(200, json.dumps(info).encode(), "application/json",
+                              [("set-cookie", "a=1"), ("set-cookie", "b=2")])
+                elif self.path == "/api/gzip":
+                    import gzip
+                    self.send(200, gzip.compress(b"compressed body\n" * 4), "text/plain",
+                              [("content-encoding", "gzip")])
+                elif self.path == "/api/upload":
+                    self.send(200, f"{len(body)} {hashlib.sha256(body).hexdigest()}".encode(), "text/plain")
+                elif self.path in ("/api/big", "/api/slow"):
+                    self.send_response(200)
+                    self.send_header("transfer-encoding", "chunked")
+                    self.end_headers()
+                    data = pattern(Upstream.BIG if self.path == "/api/big" else 30000)
+                    step = 65536 if self.path == "/api/big" else 10000
+                    try:
+                        for i in range(0, len(data), step):
+                            part = data[i:i + step]
+                            self.wfile.write(b"%x\r\n" % len(part) + part + b"\r\n")
+                            if self.path == "/api/slow":
+                                self.wfile.flush()
+                                time.sleep(0.5)
+                        self.wfile.write(b"0\r\n\r\n")
+                    except OSError:
+                        with outer.lock:
+                            outer.broken += 1
+                        self.close_connection = True
+                else:
+                    self.send(404, b"no such upstream path\n", "text/plain")
+
+            do_GET = do_POST = do_PUT = do_HEAD = handle_one
+
+        class Server(http.server.ThreadingHTTPServer):
+            daemon_threads = True
+
+            def handle_error(self, request, client_address):
+                pass  # clients (the proxy) going away mid-response is expected here
+
+        self.server = Server(("127.0.0.1", 0), H)
+        self.port = self.server.server_address[1]
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def close(self):
+        self.server.shutdown()
+        self.server.server_close()
+
+
+def closed_tcp_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as t:
+        t.bind(("127.0.0.1", 0))
+        return t.getsockname()[1]
+
+
+def echo_headers(body: bytes) -> dict:
+    import json
+    info = json.loads(body)
+    out = {}
+    for k, v in info["headers"]:
+        out.setdefault(k, []).append(v)
+    return info, out
+
+
+async def proxy_h3_checks(port: int, up: Upstream):
+    import hashlib
+    async with connect("127.0.0.1", port, configuration=client_config(), create_protocol=Client) as c:
+        h, b = await c.request("/api/echo?q=1", headers=[(b"cookie", b"a=1"), (b"cookie", b"b=2"),
+                                                          (b"x-forwarded-for", b"198.51.100.9")])
+        expect(h[b":status"] == b"200", f"proxied GET: {h}")
+        info, eh = echo_headers(b)
+        expect(info["path"] == "/api/echo?q=1", f"forwarded target {info['path']}")
+        expect(eh["host"] == [f"127.0.0.1:{up.port}"], f"host {eh.get('host')}")
+        expect(eh["x-forwarded-for"] == ["198.51.100.9, 127.0.0.1"], f"x-forwarded-for {eh.get('x-forwarded-for')}")
+        expect(eh["x-forwarded-proto"] == ["https"] and eh["x-forwarded-host"] == ["localhost"], "x-forwarded-*")
+        expect(eh["cookie"] == ["a=1; b=2"], f"cookie crumbs joined: {eh.get('cookie')}")
+        expect(b"x-hop" not in h and b"connection" not in h, "hop-by-hop response fields dropped")
+        expect(h[b"server"].startswith(b"BaseHTTP"), "upstream Server kept")
+        h, b = await c.request("/api/gzip", headers=[(b"accept-encoding", b"gzip")])
+        import gzip
+        expect(h[b"content-encoding"] == b"gzip" and gzip.decompress(b) == b"compressed body\n" * 4,
+               "encoded bodies pass through unchanged (dart-apache A7)")
+        expect("accept-encoding" not in eh, "no Accept-Encoding the client did not send")
+
+        blob = os.urandom(3 * 1000 * 1000)
+        h, b = await c.request("/api/upload", method="POST", body=blob)
+        expect(b == f"{len(blob)} {hashlib.sha256(blob).hexdigest()}".encode(), f"3 MB upload: {b[:80]!r}")
+        h, b = await c.request("/api/big")
+        expect(h[b":status"] == b"200" and b == pattern(Upstream.BIG), f"5 MB chunked download ({len(b)} bytes)")
+        t0 = time.monotonic()
+        h, b = await c.request("/api/slow")
+        expect(b == pattern(30000) and time.monotonic() - t0 > 1.0, "slow streamed body")
+        results = await asyncio.gather(*(c.request(f"/api/echo/{i}") for i in range(10)))
+        expect(all(json_path(b) == f"/api/echo/{i}" for i, (h, b) in enumerate(results)), "10 parallel requests")
+        h, b = await c.request("/apix")
+        expect(h[b":status"] == b"404" and b"no such upstream" not in b, "/apix is not proxied")
+        h, b = await c.request("/api/../hello.txt")
+        expect(h[b":status"] == b"400", f"dot segments refused: {h.get(b':status')}")
+        h, b = await c.request("/down/x")
+        expect(h[b":status"] == b"502", f"dead upstream: {h.get(b':status')}")
+
+        # Cancellation: STOP_SENDING mid-download stops the upstream too.
+        broken = up.broken
+        sid = c._quic.get_next_available_stream_id()
+        c.h3.send_headers(sid, [(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"localhost"),
+                                (b":path", b"/api/big")], end_stream=True)
+        c.responses[sid] = [None, bytearray()]
+        c.waiters[sid] = c._loop.create_future()
+        c.transmit()
+        for _ in range(200):
+            if len(c.responses[sid][1]) > 200000:
+                break
+            await asyncio.sleep(0.05)
+        c._quic.stop_stream(sid, 0x10c)  # H3_REQUEST_CANCELLED
+        c.waiters.pop(sid, None)
+        c.transmit()
+        for _ in range(100):
+            if up.broken > broken:
+                break
+            await asyncio.sleep(0.1)
+        expect(up.broken > broken, "upstream response stopped after STOP_SENDING")
+    print("PASS proxy over HTTP/3: headers, 3 MB upload, 5 MB download, slow stream, parallel, 400/404/502, "
+          "cancellation")
+
+
+def json_path(body: bytes) -> str:
+    import json
+    return json.loads(body)["path"]
+
+
+def proxy_h1_checks(port: int, tls: bool, up: Upstream):
+    import hashlib
+    host = b"Host: localhost\r\n"
+    before = len(up.peers)
+    data = h1_exchange(port, b"GET /api/echo HTTP/1.1\r\n" + host + b"Connection: keep-alive, x-private\r\n"
+                       b"X-Private: 1\r\nTE: trailers\r\n\r\n"
+                       b"GET /api/echo/2 HTTP/1.1\r\n" + host + b"Connection: close\r\n\r\n", tls, expect_close=True)
+    rs = responses(data)
+    expect([r[0] for r in rs] == [200, 200], f"proxied pipelined statuses {[r[0] for r in rs]}")
+    info, eh = echo_headers(rs[0][2])
+    expect("x-private" not in eh and "te" not in eh, f"Connection-listed fields dropped: {sorted(eh)}")
+    expect(eh["x-forwarded-proto"] == ["https" if tls else "http"], "x-forwarded-proto")
+    expect(b"x-hop" not in rs[0][1], "hop-by-hop response fields dropped")
+    expect(len(set(up.peers[before:])) == 1, f"upstream connection reused: ports {up.peers[before:]}")
+
+    blob = os.urandom(1000 * 1000)
+    chunked = b"".join(b"%x\r\n" % len(blob[i:i + 70000]) + blob[i:i + 70000] + b"\r\n"
+                       for i in range(0, len(blob), 70000)) + b"0\r\n\r\n"
+    data = h1_exchange(port, b"POST /api/upload HTTP/1.1\r\n" + host + b"Transfer-Encoding: chunked\r\n"
+                       b"Connection: close\r\n\r\n" + chunked, tls, expect_close=True)
+    rs = responses(data)
+    expect(rs[0][2] == f"{len(blob)} {hashlib.sha256(blob).hexdigest()}".encode(), "chunked 1 MB upload")
+    data = h1_exchange(port, b"GET /api/big HTTP/1.1\r\n" + host + b"Connection: close\r\n\r\n", tls,
+                       expect_close=True)
+    head, _, body = data.partition(b"\r\n\r\n")
+    expect(b"transfer-encoding: chunked" in head.lower(), "chunked to the client")
+    decoded, rest = b"", body
+    while True:
+        line, _, rest = rest.partition(b"\r\n")
+        n = int(line, 16)
+        decoded += rest[:n]
+        rest = rest[n + 2:]
+        if n == 0:
+            break
+    expect(decoded == pattern(Upstream.BIG), f"5 MB download ({len(decoded)} bytes)")
+    data = h1_exchange(port, b"GET /down/ HTTP/1.1\r\n" + host + b"Connection: close\r\n\r\n", tls, expect_close=True)
+    expect(responses(data)[0][0] == 502, "dead upstream 502")
+
+    # Cancellation: the client goes away mid-body; the upstream sees it.
+    broken = up.broken
+    sock = socket.create_connection(("127.0.0.1", port), timeout=10)
+    if tls:
+        ctx = ssl.create_default_context()
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+        sock = ctx.wrap_socket(sock, server_hostname="localhost")
+    sock.sendall(b"GET /api/big HTTP/1.1\r\n" + host + b"\r\n")
+    got = 0
+    while got < 200000:
+        got += len(sock.recv(65536))
+    sock.close()
+    for _ in range(100):
+        if up.broken > broken:
+            break
+        time.sleep(0.1)
+    expect(up.broken > broken, "upstream response stopped after the client left")
+    print(f"PASS proxy over {'HTTPS' if tls else 'HTTP'}/1.1: header policy, reuse, chunked upload, "
+          "5 MB download, 502, cancellation")
+
+
 def start(server_exe, port, root, log_path, *extra):
     log = open(log_path, "a")
     flags = subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0
@@ -502,15 +746,21 @@ def main() -> int:
     port = free_ports()
     ok = True
     procs = []
+    up = Upstream()
+    proxy_args = [f"--proxy=/api=http://127.0.0.1:{up.port}", f"--proxy=/down=http://127.0.0.1:{closed_tcp_port()}"]
     try:
         proc, log = start(args.server, port, root, os.path.join(work, "server.log"), "--http3",
-                          f"--tls-cert={cert}", f"--tls-key={key}")
+                          f"--tls-cert={cert}", f"--tls-key={key}", *proxy_args)
         procs.append((proc, log))
         asyncio.run(aioquic_checks(port))
+        asyncio.run(proxy_h3_checks(port, up))
         h1_checks(port, True, f'h3=":{port}"; ma=86400'.encode())
+        proxy_h1_checks(port, True, up)
         plain_port = free_ports()
-        procs.append(start(args.server, plain_port, root, os.path.join(work, "plain.log"), "--idle-timeout=2"))
+        procs.append(start(args.server, plain_port, root, os.path.join(work, "plain.log"), "--idle-timeout=2",
+                           *proxy_args))
         h1_checks(plain_port, False)
+        proxy_h1_checks(plain_port, False, up)
         # Slowloris: a head that never completes is dropped at the idle timeout.
         t0 = time.monotonic()
         data = h1_exchange(plain_port, b"GET / HTTP/1.1\r\nHost: localhost\r\nX-Slow: ", False, expect_close=True)
@@ -533,6 +783,7 @@ def main() -> int:
         print(f"FAIL: {type(e).__name__}: {e}")
         ok = False
     finally:
+        up.close()
         for p, lg in procs:
             if p.poll() is None:
                 p.kill()

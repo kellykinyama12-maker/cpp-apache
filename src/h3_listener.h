@@ -21,6 +21,7 @@
 #include "exchange.h"
 #include "log.h"
 #include "net.h"
+#include "router.h"
 
 namespace ca {
 
@@ -29,7 +30,7 @@ using Clock = std::chrono::steady_clock;
 
 class H3Listener {
  public:
-  H3Listener(const Config& config, const cq::tls::ServerConfig& tls, AccessLog& access_log);
+  H3Listener(const Config& config, const cq::tls::ServerConfig& tls, AccessLog& access_log, Services& services);
   ~H3Listener();
   std::expected<void, std::string> open();
   net::socket_t socket() const noexcept { return sock_.get(); }
@@ -37,6 +38,8 @@ class H3Listener {
   void on_readable(Instant now);
   // Timers, handler retries and draining; call at least every 100 ms.
   void on_tick(Instant now);
+  // Resumes the handlers that called Exchange::wake().
+  void run_woken(Instant now);
   std::optional<Instant> next_timeout() const;
   void begin_shutdown(Instant now);
   size_t connections() const;
@@ -60,9 +63,11 @@ class H3Listener {
   const Config& config_;
   const cq::tls::ServerConfig& tls_;
   AccessLog& access_log_;
+  Services& services_;
   cq::wire::TransportParams params_;
   net::Socket sock_;
   std::unordered_map<std::string, std::shared_ptr<Session>> sessions_;
+  std::vector<std::weak_ptr<Session>> woken_;
   bool stopping_ = false;
 };
 
