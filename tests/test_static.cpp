@@ -163,7 +163,10 @@ TEST_CASE("Resolver finds scripts and PATH_INFO; scripts are never static", "[st
   CHECK(php.path_info == "/extra/path");
   REQUIRE(php.script);
   CHECK(php.script->program == "php-cgi");
+#ifdef _WIN32
+  // Case-insensitive file system: another spelling is the same script.
   CHECK(root.resolve("/APP.PHP").kind == Kind::Script);
+#endif
   auto cgi = root.resolve("/cgi-bin/env");
   REQUIRE(cgi.kind == Kind::Script);
   CHECK(cgi.script == nullptr);  // run the program itself
@@ -172,7 +175,9 @@ TEST_CASE("Resolver finds scripts and PATH_INFO; scripts are never static", "[st
   // Without a PHP mapping, PHP sources are refused rather than served.
   root.config.scripts.clear();
   CHECK(root.resolve("/app.php").kind == Kind::Forbidden);
+#ifdef _WIN32
   CHECK(root.resolve("/APP.Php").kind == Kind::Forbidden);
+#endif
   write(root.dir / "php" / "index.php", "<?php");
   root.config.directory_index = {"index.php"};
   CHECK(root.resolve("/php/").kind == Kind::Forbidden);

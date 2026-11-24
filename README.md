@@ -205,6 +205,22 @@ which runs `tools/interop.py` against `--http3` and plain instances:
 - h3spec in WSL;
 - graceful shutdown.
 
+## Build on Linux (or WSL)
+
+`tools/linux_build.sh [Release|Debug|asan] [ctest args]` copies the Windows
+checkout (cpp-apache and cpp-quiche) to `~/ca-linux` and builds it with
+g++-14, CMake and Ninja, then runs ctest. `asan` builds Debug with
+AddressSanitizer and UndefinedBehaviorSanitizer. Set `CA_INTEROP_PYTHON` to a
+Python with aioquic and cryptography to include the interop test (h3spec and
+Edge run from Windows).
+
+```bash
+sudo apt-get install g++-14 ninja-build cmake python3-venv
+tr -d '\r' < /mnt/c/projects/webserver/cpp-apache/tools/linux_build.sh > /tmp/lb.sh
+bash /tmp/lb.sh asan -E interop
+CA_INTEROP_PYTHON=~/ca-venv/bin/python bash /tmp/lb.sh Release
+```
+
 ## Run
 
 ```powershell
