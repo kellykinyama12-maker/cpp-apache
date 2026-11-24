@@ -206,6 +206,7 @@ void H3Listener::start_request(Session& s, cq::h3::Event& ev) {
   Request& r = ex->request();
   r.protocol = "HTTP/3";
   r.peer = s.peer_text;
+  r.peer_port = net::address_port(s.peer);
   for (auto& [name, value] : ev.headers) {
     if (name == ":method") r.method = value;
     else if (name == ":scheme") r.scheme = value;

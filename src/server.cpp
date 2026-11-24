@@ -6,10 +6,12 @@
 #include <optional>
 #include <vector>
 
+#include "cgi.h"
 #include "h1_listener.h"
 #include "h3_listener.h"
 #include "log.h"
 #include "net.h"
+#include "child_process.h"
 #include "reactor.h"
 #include "tls_context.h"
 #include "upstream.h"
@@ -25,22 +27,29 @@ extern "C" void on_stop_signal(int) { g_stop = 1; }
 
 void request_stop() noexcept { g_stop = 1; }
 
-int run_server(const Config& config) {
-  if (!config.scripts.empty() || !config.cgi_dirs.empty() || config.front_controller) {
-    log_error("CGI and FastCGI are not available yet (sprint D)");
-    return 2;
-  }
-  Reactor reactor;
-  UpstreamPool upstreams(config);
-  Services services;
-  if (!config.proxy_routes.empty()) {
-    if (auto r = upstreams.resolve(); !r) {
-      log_error("{}", r.error());
+int run_server(const Config& configured) {
+  // Interpreters are found once, at startup: a missing php-cgi is a
+  // configuration error, and no lookup ever searches the script's directory.
+  Config config = configured;
+  for (auto& s : config.scripts) {
+    if (s.kind != ScriptMapping::Kind::Cgi || s.program.empty()) continue;
+    auto found = find_program(s.program);
+    if (!found) {
+      log_error("{}: cannot find the CGI program {}", s.extension, s.program);
       return 2;
     }
-    services.reactor = &reactor;
-    services.upstreams = &upstreams;
+    s.program = path_utf8(*found);
   }
+#ifndef _WIN32
+  std::signal(SIGPIPE, SIG_IGN);  // closed pipes and sockets are errors, not signals
+#endif
+  Reactor reactor;
+  UpstreamPool upstreams(config);
+  if (auto r = upstreams.resolve(); !r) {
+    log_error("{}", r.error());
+    return 2;
+  }
+  Services services{&reactor, &upstreams};
   std::optional<Identity> identity;
   std::optional<cq::tls::ServerConfig> quic;
   std::optional<TlsContext> tcp_tls;

@@ -12,11 +12,8 @@ proxying, over HTTP/3 with an HTTPS/1.1 fallback. See [docs/PLAN.md](docs/PLAN.m
 | A | Config, PEM certificates, event loop, resolver, static files, HTTP/3 listener, access log, graceful stop | **Done**: aioquic, Edge and h3spec (85/85) pass |
 | B | HTTPS/1.1 and plain HTTP/1.1 over TCP, with `Alt-Svc` advertising HTTP/3 | **Done**: pipelining, keep-alive, framing and smuggling checks, Edge discovers h3 |
 | C | Reverse proxy to HTTP/1.1 upstreams over both transports | **Done**: streaming both ways, pooled keep-alive upstreams, failover, timeouts, cancellation |
-| D | CGI/1.1 and FastCGI (php-cgi, php-fpm, any CGI program) | Next |
-| E | Multicore, Linux build, NGINX benchmarks | Planned |
-
-The CGI and FastCGI options are parsed but rejected at startup until sprint
-D lands.
+| D | CGI/1.1 and FastCGI (php-cgi, php-fpm, any CGI program) | **Done**: php-cgi over CGI and FastCGI, Python CGI, uploads, cancellation, pooled FastCGI |
+| E | Multicore, Linux build, NGINX benchmarks | Next |
 
 ## Transports
 
@@ -109,6 +106,78 @@ cpp-apache.exe --http3 --dev --root=C:\sites\example `
 See [docs/dart-apache-defects.md](docs/dart-apache-defects.md) A2-A8 for
 the dart-apache proxy defects these choices fix.
 
+## CGI and FastCGI
+
+```powershell
+# PHP through CGI (one php-cgi process per request).
+cpp-apache.exe --http3 --dev --root=C:\sites\app --php-cgi=php-cgi --front-controller=/index.php
+# PHP through FastCGI: php-fpm, or on Windows `php-cgi -b 127.0.0.1:9000`.
+cpp-apache.exe --http3 --dev --root=C:\sites\app --php-fpm=127.0.0.1:9000 --fastcgi-pool=4
+# Any language: extension mappings and CGI directories.
+cpp-apache.exe --root=C:\sites\x --cgi=.py=python --cgi=.pl=perl --cgi-dir=/cgi-bin
+```
+
+- **Mappings:**
+  - `--php-cgi=PROG` and `--cgi=.ext=PROG` run PROG with the script's path.
+    An empty PROG runs the script itself.
+  - `--php-fpm=HOST:PORT` and `--fastcgi=.ext=HOST:PORT` send scripts to a
+    FastCGI responder.
+  - Every file under a `--cgi-dir` runs as a program, through its
+    extension's mapping if it has one.
+  - Interpreters are found on PATH at startup, and a missing one stops the
+    server.
+  - Scripts run only with a mapping. Without one, PHP sources get 403.
+- **Request mapping:** `SCRIPT_NAME` and `PATH_INFO` are split at the
+  first segment that names a script (`/app.php/extra`). With
+  `--front-controller`, requests for missing files run that script with
+  the original `REQUEST_URI` (Laravel, Symfony, WordPress permalinks).
+- **Environment (RFC 3875):**
+  - It carries the usual variables, plus `REQUEST_URI`, `HTTPS`,
+    `REQUEST_SCHEME`, `REMOTE_PORT` and `REDIRECT_STATUS` (which php-cgi
+    requires).
+  - Request fields become `HTTP_*`, except `Proxy` (httpoxy) and names
+    with characters other than letters, digits and `-`, which could
+    impersonate other fields.
+  - HTTP/3's `:authority` becomes `HTTP_HOST`.
+  - CGI programs also get PATH and, on Windows, SystemRoot, COMSPEC, TEMP
+    and the like. Nothing else from the server's environment is passed.
+- **Request bodies:**
+  - Bodies stream to stdin or FastCGI STDIN.
+  - A body with no declared length (chunked HTTP/1.1, HTTP/3) is read
+    first, up to `--max-body`, so `CONTENT_LENGTH` is always exact.
+  - A body that differs from its declared length gets 400.
+- **Responses:**
+  - Output streams back as it arrives, with bounded buffers.
+  - `Status`, `Location` (302 when there is no `Status`) and repeated
+    fields such as `Set-Cookie` are kept, as is a declared Content-Length
+    (enforced).
+  - Stray lines before the head (php-cgi startup warnings) are dropped and
+    logged.
+  - A missing or malformed head gets 502. A script's stderr goes to the
+    error log.
+- **Processes:**
+  - On Windows, a child inherits only its own pipes and runs in a job
+    object, so killing it also ends anything it started.
+  - `--cgi-timeout` (default 60 s) and a client that goes away both kill
+    the script. A timeout gets 504 if the head was not yet sent.
+  - Nothing from the request ever reaches the command line. Passing the
+    query string as arguments caused CVE-2012-1823 and CVE-2024-4577 in
+    php-cgi.
+- **FastCGI connections:**
+  - By default, one connection per request (as nginx does).
+  - `--fastcgi-pool=N` keeps up to N connections per backend with
+    `FCGI_KEEP_CONN`. When all N are busy, requests queue for one.
+  - N must not exceed the backend's workers: a php-fpm worker or a
+    `php-cgi -b` process stays with a kept connection. On Windows,
+    `php-cgi -b` is a single worker, so use `--fastcgi-pool=1` there.
+  - `php-cgi -b` exits after 500 requests unless `PHP_FCGI_MAX_REQUESTS=0`
+    is set.
+- **Backend failures:** an overloaded backend (`FCGI_OVERLOADED`) gets
+  503, and a backend that closes mid-request gets 502.
+
+See [docs/dart-apache-defects.md](docs/dart-apache-defects.md) A9-A12 for
+the dart-apache CGI defects these choices fix.
+
 ## Build (Windows, WinLibs MinGW GCC; cpp-quiche checked out beside this folder)
 
 ```powershell
@@ -124,6 +193,10 @@ which runs `tools/interop.py` against `--http3` and plain instances:
 - the reverse proxy against a Python upstream over HTTP/3, HTTPS/1.1 and
   HTTP/1.1: header policy, uploads, a 5 MB download, slow streams, reuse,
   gzip pass-through, 400/404/502, and cancellation;
+- with php-cgi on PATH: PHP through CGI and FastCGI (`php-cgi -b`) and a
+  Python CGI script over HTTP/3 and HTTPS/1.1: environment, httpoxy, forms,
+  cookies, 1 MB uploads (also chunked), redirects, the front controller,
+  stderr logging, and killing a cancelled script;
 - HTTPS/1.1 and HTTP/1.1 checks: pipelining, keep-alive, HEAD, a 1 MB body,
   ranges, HTTP/1.0, framing and smuggling rejections, `Expect`, and the idle
   timeout;
@@ -162,6 +235,11 @@ src/router.*       handler selection
 src/proxy_handler.*  reverse proxy: header policy and the streaming handler
 src/upstream.*     upstream addresses, round-robin, keep-alive pool
 src/reactor.*      handler-owned sockets and deadlines in the event loop
+src/cgi.*          CGI environment and script response parsing
+src/script_handler.*  shared CGI/FastCGI handler: body, timeout, stderr
+src/cgi_handler.cpp   CGI programs
+src/fastcgi.*      FastCGI records and handler
+src/child_process.*   child processes with pollable stdio (Windows pipe bridges)
 src/h1_parser.*    HTTP/1.1 request and response heads, chunked bodies
 src/h1_listener.*  HTTP/1.1 and HTTPS/1.1 over TCP (AWS-LC libssl)
 src/h3_listener.*  HTTP/3 on cpp-quiche

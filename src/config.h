@@ -60,6 +60,7 @@ struct Config {
   std::vector<std::string> cgi_dirs;     // URL prefixes ("/cgi-bin/") whose files are CGI programs
   std::optional<std::string> front_controller;  // e.g. "/index.php"
   int cgi_timeout_seconds = 60;
+  size_t fastcgi_pool = 0;  // FCGI_KEEP_CONN connections per backend; 0: one per request
   std::optional<std::string> spa_fallback;
   bool access_log = true;
   std::optional<std::filesystem::path> access_log_file;

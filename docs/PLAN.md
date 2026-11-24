@@ -82,7 +82,8 @@ through FastCGI) and `--front-controller=/index.php`.
 cpp-apache only: `--h3-only` (no TCP listener), `--grace-seconds=`,
 `--max-requests=` (GOAWAY after N requests per connection),
 `--access-log=FILE`, `--proxy-timeout=` (upstream connect and inactivity),
-`--cgi=.ext=PROGRAM` (repeatable; an empty program runs
+`--fastcgi-pool=N` (FCGI_KEEP_CONN connections per backend; default 0, one
+per request), `--cgi=.ext=PROGRAM` (repeatable; an empty program runs
 the script itself), `--cgi-dir=/cgi-bin` (every file under it is a CGI
 program), `--fastcgi=.ext=host:port` (repeatable) and `--cgi-timeout=`.
 Options it does not support (for example `--wt-path`, `--laravel`,

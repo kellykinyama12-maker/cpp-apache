@@ -22,7 +22,7 @@ struct Resolution {
   enum class Kind : uint8_t { File, Script, Redirect, Forbidden, NotFound };
   Kind kind = Kind::NotFound;
   std::filesystem::path file;             // File and Script
-  const ScriptMapping* script = nullptr;  // Script; null for a CGI-directory program
+  const ScriptMapping* script = nullptr;  // Script; null for a CGI-directory program without a mapping
   std::string script_name;                // Script: URL path of the script (SCRIPT_NAME)
   std::string path_info;                  // Script: the rest of the URL path (PATH_INFO)
   std::string location;                   // Redirect

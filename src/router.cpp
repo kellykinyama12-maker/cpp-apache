@@ -4,6 +4,7 @@
 
 #include "proxy_handler.h"
 #include "resolver.h"
+#include "script_handler.h"
 #include "static_handler.h"
 
 namespace ca {
@@ -59,6 +60,20 @@ std::unique_ptr<Handler> route(const Config& config, Services& services, Exchang
     if (const ProxyRoute* p = match_proxy_route(config, r.path)) return make_proxy_handler(config, services, ex, *p);
   }
   Resolution res = resolve(config, r.path, r.raw_path, r.query);
+  if (res.kind == Resolution::Kind::NotFound && config.front_controller) {
+    // Requests for missing files run the front controller with the
+    // original REQUEST_URI (Laravel, Symfony, WordPress permalinks).
+    Resolution fc = resolve(config, *config.front_controller, *config.front_controller, "");
+    if (fc.kind == Resolution::Kind::Script) {
+      fc.path_info.clear();
+      res = std::move(fc);
+    }
+  }
+  if (res.kind == Resolution::Kind::Script && services.reactor && services.upstreams) {
+    if (res.script && res.script->kind == ScriptMapping::Kind::FastCgi)
+      return make_fastcgi_handler(config, services, ex, std::move(res));
+    return make_cgi_handler(config, services, ex, std::move(res));
+  }
   return std::make_unique<StaticHandler>(config, ex, std::move(res));
 }
 

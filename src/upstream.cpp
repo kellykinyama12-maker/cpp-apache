@@ -20,6 +20,10 @@ std::expected<void, std::string> UpstreamPool::resolve() {
       if (auto r = resolve(u); !r) return r;
     }
   }
+  for (const auto& s : config_.scripts) {
+    if (s.kind != ScriptMapping::Kind::FastCgi) continue;
+    if (auto r = resolve(s.fastcgi); !r) return r;
+  }
   return {};
 }
 
@@ -55,19 +59,71 @@ std::optional<net::Socket> UpstreamPool::take(const Upstream& u, cq::Instant now
     Idle c = std::move(idle.back());
     idle.pop_back();
     if (now - c.since < kIdleTimeout && alive(c.sock.get())) return std::move(c.sock);
+    dropped(it->second);
   }
   return std::nullopt;
 }
 
 void UpstreamPool::put(const Upstream& u, net::Socket s, cq::Instant now) {
-  auto& idle = entries_[&u].idle;
-  if (idle.size() >= kMaxIdlePerUpstream) idle.pop_front();
-  idle.push_back(Idle{std::move(s), now});
+  auto& e = entries_[&u];
+  if (e.idle.size() >= kMaxIdlePerUpstream) {
+    e.idle.pop_front();
+    dropped(e);
+  }
+  e.idle.push_back(Idle{std::move(s), now});
+  wake_one(e);
 }
 
 void UpstreamPool::on_tick(cq::Instant now) {
   for (auto& [u, e] : entries_) {
-    while (!e.idle.empty() && now - e.idle.front().since >= kIdleTimeout) e.idle.pop_front();
+    while (!e.idle.empty() && now - e.idle.front().since >= kIdleTimeout) {
+      e.idle.pop_front();
+      dropped(e);
+    }
+  }
+}
+
+void UpstreamPool::dropped(Entry& e) {
+  if (!e.counted || e.open == 0) return;
+  --e.open;
+  wake_one(e);
+}
+
+void UpstreamPool::wake_one(Entry& e) {
+  if (e.waiters.empty()) return;
+  auto w = std::move(e.waiters.front());
+  e.waiters.pop_front();
+  w.second();
+}
+
+bool UpstreamPool::try_open(const Upstream& u, size_t limit) {
+  auto& e = entries_[&u];
+  e.counted = true;
+  if (e.open >= limit) return false;
+  ++e.open;
+  return true;
+}
+
+void UpstreamPool::closed(const Upstream& u) {
+  auto& e = entries_[&u];
+  if (e.open > 0) --e.open;
+  wake_one(e);
+}
+
+size_t UpstreamPool::open(const Upstream& u) const {
+  auto it = entries_.find(&u);
+  return it == entries_.end() ? 0 : it->second.open;
+}
+
+UpstreamPool::WaitId UpstreamPool::wait(const Upstream& u, std::function<void()> wake) {
+  const WaitId id = next_wait_++;
+  entries_[&u].waiters.emplace_back(id, std::move(wake));
+  return id;
+}
+
+void UpstreamPool::cancel_wait(WaitId id) {
+  for (auto& [u, e] : entries_) {
+    std::erase_if(e.waiters, [&](const auto& w) { return w.first == id; });
   }
 }
 

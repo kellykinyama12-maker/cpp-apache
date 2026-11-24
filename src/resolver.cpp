@@ -159,7 +159,7 @@ Resolution resolve(const Config& config, std::string_view url_path, std::string_
     Resolution r;
     r.kind = Resolution::Kind::Script;
     r.file = *canon;
-    r.script = cgi_dir ? nullptr : script;
+    r.script = script;  // null for a CGI-directory program without a mapping
     r.script_name = url;
     for (size_t j = i + 1; j < segments.size(); ++j) {
       r.path_info += '/';

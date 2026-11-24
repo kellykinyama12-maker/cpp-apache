@@ -164,6 +164,12 @@ std::string address_text(const sockaddr_storage& a) {
   return buf;
 }
 
+uint16_t address_port(const sockaddr_storage& a) {
+  if (a.ss_family == AF_INET) return ntohs(reinterpret_cast<const sockaddr_in&>(a).sin_port);
+  if (a.ss_family == AF_INET6) return ntohs(reinterpret_cast<const sockaddr_in6&>(a).sin6_port);
+  return 0;
+}
+
 std::expected<std::vector<Address>, std::string> resolve_tcp(const std::string& host, uint16_t port) {
   addrinfo hints{};
   hints.ai_family = AF_UNSPEC;

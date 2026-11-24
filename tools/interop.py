@@ -21,6 +21,11 @@ key (exercising --tls-cert/--tls-key) and a temporary document root, then:
             prefixes, dot segments, a dead upstream (502) and a client that
             leaves mid-response.
   h3spec    the HTTP/3 and QUIC conformance suite, run in WSL.
+  scripts   with php-cgi on PATH: PHP through CGI (php-cgi) and FastCGI
+            (php-cgi -b, --fastcgi-pool=1), and a Python CGI script, over
+            HTTP/3 and HTTPS/1.1: environment, httpoxy, forms, cookies,
+            1 MB uploads (also chunked), redirects, statuses, the front
+            controller, stderr logging, and killing a cancelled script.
 
 Needs a Python with aioquic and cryptography (cpp-quiche's
 build/interop-venv). Exits non-zero on the first failure.
@@ -128,6 +133,156 @@ def make_root(work: str) -> str:
         with open(os.path.join(root, name), "wb") as f:
             f.write(data)
     return root
+
+
+PHP_APP = r"""<?php
+setcookie('a', '1');
+setcookie('b', '2');
+$files = [];
+foreach ($_FILES as $k => $f) {
+    $files[$k] = ['name' => $f['name'], 'size' => $f['size'], 'md5' => $f['error'] ? null : md5_file($f['tmp_name'])];
+}
+header('Content-Type: application/json');
+echo json_encode([
+    'method' => $_SERVER['REQUEST_METHOD'], 'uri' => $_SERVER['REQUEST_URI'], 'script' => $_SERVER['SCRIPT_NAME'],
+    'path_info' => $_SERVER['PATH_INFO'] ?? null, 'query' => $_GET, 'post' => $_POST, 'files' => $files,
+    'https' => $_SERVER['HTTPS'] ?? null, 'host' => $_SERVER['HTTP_HOST'] ?? null,
+    'proxy' => getenv('HTTP_PROXY') ?: null, 'protocol' => $_SERVER['SERVER_PROTOCOL'], 'cookie' => $_COOKIE,
+    'sapi' => PHP_SAPI, 'input' => strlen(file_get_contents('php://input')),
+]);
+"""
+
+PY_CGI = """import os, sys
+n = int(os.environ.get("CONTENT_LENGTH") or 0)
+body = sys.stdin.buffer.read(n)
+sys.stdout.write("Content-Type: text/plain\\nX-Lang: python\\n\\n")
+sys.stdout.flush()
+sys.stdout.buffer.write(b"python %s %s %d\\n" % (os.environ["REQUEST_METHOD"].encode(),
+                                                os.environ.get("PATH_INFO", "").encode(), len(body)))
+"""
+
+
+def make_php_root(work: str) -> str:
+    root = os.path.join(work, "php")
+    os.makedirs(os.path.join(root, "cgi-bin"))
+    files = {
+        "app.php": PHP_APP,
+        "redir.php": "<?php header('Location: /app.php?from=redir');",
+        "status.php": "<?php http_response_code(418); echo 'teapot';",
+        "stderr.php": "<?php error_log('cpp-apache-stderr-check'); echo 'ok';",
+        "front.php": "<?php echo 'front ', $_SERVER['REQUEST_URI'];",
+        "slow.php": "<?php echo str_repeat('x', 100000); flush(); sleep(3); "
+                    "file_put_contents(__DIR__ . '/../marker-' . basename($_GET['id']), 'ran');",
+        "cgi-bin/hello.py": PY_CGI,
+    }
+    for name, data in files.items():
+        with open(os.path.join(root, name), "w", newline="\n") as f:
+            f.write(data)
+    return root
+
+
+def multipart(fields: dict, files: dict):
+    boundary = "----cpp-apache-" + os.urandom(8).hex()
+    parts = []
+    for k, v in fields.items():
+        parts.append(f'--{boundary}\r\nContent-Disposition: form-data; name="{k}"\r\n\r\n{v}\r\n'.encode())
+    for k, (name, data) in files.items():
+        parts.append(f'--{boundary}\r\nContent-Disposition: form-data; name="{k}"; filename="{name}"\r\n'
+                     f'Content-Type: application/octet-stream\r\n\r\n'.encode() + data + b"\r\n")
+    parts.append(f"--{boundary}--\r\n".encode())
+    return b"".join(parts), f"multipart/form-data; boundary={boundary}".encode()
+
+
+async def script_h3_checks(port: int, mode: str):
+    import hashlib
+    import json
+    async with connect("127.0.0.1", port, configuration=client_config(), create_protocol=Client) as c:
+        h, b = await c.request("/app.php/extra?x=1", headers=[(b"proxy", b"http://evil:1")])
+        expect(h[b":status"] == b"200", f"{mode} GET: {h} {b[:200]!r}")
+        j = json.loads(b)
+        expect(j["path_info"] == "/extra" and j["query"] == {"x": "1"} and j["script"] == "/app.php", f"{j}")
+        expect(j["https"] == "on" and j["host"] == "localhost" and j["protocol"] == "HTTP/3", f"{j}")
+        expect(j["proxy"] is None, "httpoxy: no HTTP_PROXY")
+        expect(j["sapi"] == "cgi-fcgi", f"sapi {j['sapi']}")
+
+        h, b = await c.request("/app.php", method="POST", body=b"a=1&b=two",
+                               headers=[(b"content-type", b"application/x-www-form-urlencoded"),
+                                        (b"content-length", b"9"), (b"cookie", b"c=3"), (b"cookie", b"d=4")])
+        j = json.loads(b)
+        expect(j["post"] == {"a": "1", "b": "two"} and j["cookie"] == {"c": "3", "d": "4"}, f"form post: {j}")
+        blob = os.urandom(1000 * 1000)
+        body, ctype = multipart({"title": "upload"}, {"file": ("blob.bin", blob)})
+        h, b = await c.request("/app.php", method="POST", body=body,
+                               headers=[(b"content-type", ctype), (b"content-length", str(len(body)).encode())])
+        j = json.loads(b)
+        f = j["files"].get("file", {})
+        expect(f.get("size") == len(blob) and f.get("md5") == hashlib.md5(blob).hexdigest(), f"1 MB upload: {f}")
+        # Without Content-Length (the length is learned by reading the body first).
+        h, b = await c.request("/app.php", method="POST", body=b"z=26",
+                               headers=[(b"content-type", b"application/x-www-form-urlencoded")])
+        expect(json.loads(b)["post"] == {"z": "26"}, "POST without Content-Length")
+
+        h, b = await c.request("/redir.php")
+        expect(h[b":status"] == b"302" and h[b"location"] == b"/app.php?from=redir", f"redirect {h}")
+        h, b = await c.request("/status.php")
+        expect(h[b":status"] == b"418" and b == b"teapot", "custom status")
+        h, b = await c.request("/no/such/page?q=1")
+        expect(h[b":status"] == b"200" and b == b"front /no/such/page?q=1", f"front controller: {b!r}")
+        h, b = await c.request("/stderr.php")
+        expect(b == b"ok", "stderr script")
+        results = await asyncio.gather(*(c.request(f"/app.php?n={i}") for i in range(10)))
+        expect(all(json.loads(b)["query"] == {"n": str(i)} for i, (h, b) in enumerate(results)), "10 parallel")
+        if mode == "cgi":
+            h, b = await c.request("/cgi-bin/hello.py/pi", method="POST", body=b"abc")
+            expect(h[b":status"] == b"200" and b == b"python POST /pi 3\n", f"python CGI: {b!r}")
+    print(f"PASS {mode} over HTTP/3: environment, httpoxy, form post, cookies, 1 MB upload, unknown length, "
+          f"redirect, status, front controller, parallel{', python CGI' if mode == 'cgi' else ''}")
+
+
+def script_h1_checks(port: int, mode: str, work: str):
+    import hashlib
+    import json
+    host = b"Host: localhost\r\n"
+    data = h1_exchange(port, b"GET /app.php?k=v HTTP/1.1\r\n" + host + b"Connection: close\r\n\r\n", True,
+                       expect_close=True)
+    head, _, body = data.partition(b"\r\n\r\n")
+    expect(head.lower().count(b"\r\nset-cookie: ") == 2, f"two Set-Cookie fields: {head!r}")
+    blob = os.urandom(1000 * 1000)
+    mp, ctype = multipart({}, {"file": ("blob.bin", blob)})
+    chunked = b"".join(b"%x\r\n" % len(mp[i:i + 50000]) + mp[i:i + 50000] + b"\r\n"
+                       for i in range(0, len(mp), 50000)) + b"0\r\n\r\n"
+    data = h1_exchange(port, b"POST /app.php HTTP/1.1\r\n" + host + b"Content-Type: " + ctype +
+                       b"\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n" + chunked, True,
+                       expect_close=True)
+    head, _, body = data.partition(b"\r\n\r\n")
+    if b"transfer-encoding: chunked" in head.lower():
+        decoded, rest = b"", body
+        while True:
+            line, _, rest = rest.partition(b"\r\n")
+            n = int(line, 16)
+            decoded += rest[:n]
+            rest = rest[n + 2:]
+            if n == 0:
+                break
+        body = decoded
+    f = json.loads(body)["files"].get("file", {})
+    expect(f.get("md5") == hashlib.md5(blob).hexdigest(), f"chunked 1 MB upload: {f}")
+    if mode == "cgi":
+        # A client that leaves mid-response: the script is killed, so its
+        # last line never runs.
+        sock = socket.create_connection(("127.0.0.1", port), timeout=10)
+        ctx = ssl.create_default_context()
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+        sock = ctx.wrap_socket(sock, server_hostname="localhost")
+        sock.sendall(b"GET /slow.php?id=cancel HTTP/1.1\r\n" + host + b"\r\n")
+        got = 0
+        while got < 1000:
+            got += len(sock.recv(65536))
+        sock.close()
+        time.sleep(4.5)
+        expect(not os.path.exists(os.path.join(work, "marker-cancel")), "cancelled CGI script was killed")
+    print(f"PASS {mode} over HTTPS/1.1: Set-Cookie, chunked 1 MB upload{', cancellation kills' if mode == 'cgi' else ''}")
 
 
 def make_certificate(work: str):
@@ -720,9 +875,14 @@ def start(server_exe, port, root, log_path, *extra):
 def free_ports() -> int:
     # A port number free for both TCP (HTTP/1.1) and UDP (HTTP/3). TCP first:
     # Windows reserves many TCP ranges (Hyper-V, WSL) that UDP does not.
-    for _ in range(20):
+    # Ephemeral ports first, then random ones below that range.
+    import random
+    for attempt in range(400):
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as t:
-            t.bind(("127.0.0.1", 0))
+            try:
+                t.bind(("127.0.0.1", 0 if attempt < 100 else random.randint(20000, 45000)))
+            except OSError:
+                continue
             p = t.getsockname()[1]
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as u:
             try:
@@ -761,6 +921,30 @@ def main() -> int:
                            *proxy_args))
         h1_checks(plain_port, False)
         proxy_h1_checks(plain_port, False, up)
+        php_cgi = shutil.which("php-cgi")
+        if php_cgi:
+            php_root = make_php_root(work)
+            php_args = [f"--tls-cert={cert}", f"--tls-key={key}", "--http3", "--front-controller=/front.php"]
+            cgi_port = free_ports()
+            procs.append(start(args.server, cgi_port, php_root, os.path.join(work, "cgi.log"), *php_args,
+                               "--php-cgi=php-cgi", f"--cgi=.py={sys.executable}", "--cgi-dir=/cgi-bin"))
+            asyncio.run(script_h3_checks(cgi_port, "cgi"))
+            script_h1_checks(cgi_port, "cgi", work)
+            fcgi_port, backend_port = free_ports(), closed_tcp_port()
+            fpm_env = dict(os.environ, PHP_FCGI_MAX_REQUESTS="0")
+            fpm = subprocess.Popen([php_cgi, "-b", f"127.0.0.1:{backend_port}"], env=fpm_env,
+                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            procs.append((fpm, open(os.devnull, "w")))
+            procs.append(start(args.server, fcgi_port, php_root, os.path.join(work, "fastcgi.log"), *php_args,
+                               f"--php-fpm=127.0.0.1:{backend_port}", "--fastcgi-pool=1"))
+            asyncio.run(script_h3_checks(fcgi_port, "fastcgi"))
+            script_h1_checks(fcgi_port, "fastcgi", work)
+            for name in ("cgi.log", "fastcgi.log"):
+                with open(os.path.join(work, name), errors="replace") as f:
+                    expect("cpp-apache-stderr-check" in f.read(), f"script stderr in {name}")
+            print("PASS script stderr reaches the error log (CGI and FastCGI)")
+        else:
+            print("SKIP php-cgi not found: CGI and FastCGI checks")
         # Slowloris: a head that never completes is dropped at the idle timeout.
         t0 = time.monotonic()
         data = h1_exchange(plain_port, b"GET / HTTP/1.1\r\nHost: localhost\r\nX-Slow: ", False, expect_close=True)

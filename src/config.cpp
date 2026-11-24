@@ -44,7 +44,7 @@ constexpr std::string_view kValueOptions[] = {
     "address", "port", "root", "server-name", "tls-cert", "tls-key", "advertise-h3", "idle-timeout",
     "max-body", "proxy", "spa-fallback", "access-log", "grace-seconds", "max-requests", "directory-index",
     "workers", "alt-svc-max-age", "php-cgi", "php-fpm", "front-controller", "cgi", "cgi-dir", "fastcgi",
-    "cgi-timeout", "proxy-timeout",
+    "cgi-timeout", "proxy-timeout", "fastcgi-pool",
 };
 // Options that may be given more than once.
 constexpr std::string_view kRepeatable[] = {"proxy", "cgi", "cgi-dir", "fastcgi"};
@@ -294,6 +294,7 @@ std::expected<Config, std::string> parse_args(std::span<const std::string_view> 
   }
   if (auto e = number("cgi-timeout", c.cgi_timeout_seconds)) return std::unexpected(*e);
   if (c.cgi_timeout_seconds <= 0) return std::unexpected("--cgi-timeout must be positive");
+  if (auto e = number("fastcgi-pool", c.fastcgi_pool)) return std::unexpected(*e);
   // dart-apache's DirectoryIndex default, when PHP can actually run.
   if (!values.contains("directory-index") && c.script_for("index.php")) c.directory_index = {"index.php", "index.html"};
 
@@ -332,6 +333,9 @@ std::string usage() {
   --cgi-dir=/cgi-bin         every file under this URL path is a CGI program
   --front-controller=/index.php   route requests for missing files here
   --cgi-timeout=SECONDS      default 60
+  --fastcgi-pool=N           keep up to N connections per FastCGI backend
+                             (FCGI_KEEP_CONN; N must not exceed its workers).
+                             Default 0: a new connection per request
   --idle-timeout=SECONDS     default 120
   --max-body=BYTES           default 10485760
   --max-requests=N           GOAWAY after N requests per connection

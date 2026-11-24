@@ -53,6 +53,7 @@ struct Request {
   std::string protocol;   // "HTTP/3" or "HTTP/1.1", for logs
   Headers headers;
   std::string peer;       // client address, for logs and X-Forwarded-For
+  uint16_t peer_port = 0;  // REMOTE_PORT for CGI
 };
 
 // Splits and decodes a request target ("/a%20b?x=1"). nullopt for an

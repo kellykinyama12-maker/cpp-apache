@@ -41,6 +41,11 @@ add_library(ca STATIC
   src/reactor.cpp
   src/upstream.cpp
   src/proxy_handler.cpp
+  src/child_process.cpp
+  src/cgi.cpp
+  src/script_handler.cpp
+  src/cgi_handler.cpp
+  src/fastcgi.cpp
   src/h1_parser.cpp
   src/h1_listener.cpp
   src/h3_listener.cpp
@@ -74,6 +79,7 @@ if(CA_BUILD_TESTS)
   set(CA_CATCH2_DIR "${CA_QUICHE_DIR}/third_party/catch2" CACHE PATH "Catch2 source tree")
   add_subdirectory("${CA_CATCH2_DIR}" third_party/catch2 EXCLUDE_FROM_ALL SYSTEM)
   add_executable(ca_tests
+    tests/test_cgi.cpp
     tests/test_config.cpp
     tests/test_h1.cpp
     tests/test_http.cpp
@@ -83,6 +89,11 @@ if(CA_BUILD_TESTS)
   target_link_libraries(ca_tests PRIVATE ca Catch2::Catch2WithMain)
   target_compile_options(ca_tests PRIVATE ${CA_WARNINGS})
   ca_static_runtime(ca_tests)
+  # A CGI program for the CGI handler tests.
+  add_executable(ca_test_cgi tests/cgi_helper.cpp)
+  ca_static_runtime(ca_test_cgi)
+  add_dependencies(ca_tests ca_test_cgi)
+  target_compile_definitions(ca_tests PRIVATE "CA_TEST_CGI=\"$<TARGET_FILE:ca_test_cgi>\"")
   list(APPEND CMAKE_MODULE_PATH "${CA_CATCH2_DIR}/extras")
   include(Catch)
   catch_discover_tests(ca_tests)

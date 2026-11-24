@@ -35,7 +35,8 @@ bool safe_field(std::string_view s) { return s.find_first_of("\r\n") == std::str
 class H1Listener::Conn {
  public:
   Conn(H1Listener& l, net::Socket s, const sockaddr_storage& peer, SSL* ssl, cq::Instant now)
-      : l_(l), sock_(std::move(s)), ssl_(ssl), peer_(net::address_text(peer)), last_activity_(now) {
+      : l_(l), sock_(std::move(s)), ssl_(ssl), peer_(net::address_text(peer)), peer_port_(net::address_port(peer)),
+        last_activity_(now) {
     phase_ = ssl_ ? Phase::Handshake : Phase::Head;
   }
   ~Conn() {
@@ -216,6 +217,7 @@ class H1Listener::Conn {
   net::Socket sock_;
   SSL* ssl_;
   std::string peer_;
+  uint16_t peer_port_;
   Phase phase_;
   cq::Instant last_activity_;
   std::string in_, out_;
@@ -390,6 +392,7 @@ void H1Listener::Conn::start_request(H1Head head) {
   r.scheme = ssl_ ? "https" : "http";
   r.protocol = head_.minor == 0 ? "HTTP/1.0" : "HTTP/1.1";
   r.peer = peer_;
+  r.peer_port = peer_port_;
   for (const auto& [name, value] : head_.headers) r.headers.add(name, value);
   if (auto t = parse_target(r.target)) {
     r.path = std::move(t->path);

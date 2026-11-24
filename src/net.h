@@ -57,6 +57,12 @@ class Socket {
   socket_t get() const noexcept { return s_; }
   bool valid() const noexcept { return s_ != kInvalid; }
   void reset() noexcept;
+  // Gives up ownership.
+  socket_t release() noexcept {
+    const socket_t s = s_;
+    s_ = kInvalid;
+    return s;
+  }
 
  private:
   socket_t s_ = kInvalid;
@@ -72,6 +78,7 @@ std::expected<Socket, std::string> bind_udp(const std::string& address, uint16_t
 std::expected<Socket, std::string> listen_tcp(const std::string& address, uint16_t port, int backlog = 512);
 // "1.2.3.4" / "::1" without the port.
 std::string address_text(const sockaddr_storage& a);
+uint16_t address_port(const sockaddr_storage& a);
 
 struct Address {
   sockaddr_storage storage{};
