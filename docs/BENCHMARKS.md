@@ -1,7 +1,8 @@
 # cpp-apache versus nginx
 
-Sprint E measurements (doc 23 section 3). The numbers only describe this setup.
-Read the limits section before quoting a ratio.
+Sprint E (single core) and sprint F (4 workers) measurements (doc 23
+section 3). The numbers only describe this setup. Read the limits section
+before quoting a ratio.
 
 ## Method
 
@@ -93,8 +94,8 @@ compare.
     on `lo`.
   - Results on real networks, where congestion control and loss recovery
     matter, may differ in either direction.
-- **One worker.** Neither server is measured multicore. cpp-apache does not
-  have multicore yet: `SO_REUSEPORT` with CID routing is planned.
+- **Worker counts.** The tables above use one worker per server, and the
+  multicore section below uses 4. Nothing was measured beyond 4 workers.
 - **h2load is the only client.** It is efficient at 1 KiB, but it is a
   synthetic load, not browser traffic.
 - **Run-to-run variance** within a session is about ±10%, which matters for
@@ -118,6 +119,64 @@ and re-verified with the interop and conformance gates (doc 23 section 8):
 - **cpp-quiche defect D29:** the control and QPACK streams are sent before
   responses, so h2load no longer fails requests on new connections.
 
+## Multicore: 4 workers each
+
+Sprint F, 2026-11-25:
+
+- **Command:** `bench.py --workers 4`, 5 paired trials of 60 s.
+- **cpp-apache:** `--workers=4`.
+- **nginx:** `worker_processes 4`, with `reuseport` on the QUIC and TLS
+  listeners.
+- **Placement:**
+  - Both servers are confined to CPUs 0-3.
+  - h2load runs 8 threads on CPUs 8-15.
+  - The backends run on CPUs 4-7: the origin nginx has 4 workers, and each
+    php-fpm pool has 16 children for 4 x 4 pooled connections.
+- **Raw data:** `~/ca-bench/results/bench-20261125-132837.json`.
+
+| Workload | cpp-apache req/s | nginx req/s | Ratio | Per CPU-second | p99 cpp-apache / nginx |
+|---|---|---|---|---|---|
+| HTTP/3 static 1 KiB | 250,771 | 321,083 | 0.78x (not established, see below) | 0.64x | 16 / 5.3 ms |
+| HTTP/3 static 100 KiB | 26,717 | 15,700 | **1.70x** | 1.59x | 14 / 40 ms |
+| HTTP/3 static 1 MiB | 2,049 | 1,660 | **1.23x** | 1.37x | 33 / 62 ms |
+| HTTP/1.1 static 1 KiB | 224,782 | 294,047 | **0.76x** | 0.75x | 1.3 / 1.0 ms |
+| HTTP/3 proxy 1 KiB | 161,979 | 116,911 | **1.39x** | 1.37x | 13 / 23 ms |
+| HTTP/3 PHP hello | 54,163 | 45,837 | 1.18x (not claimable) | 0.86x | 17 / 6.0 ms |
+
+### What this shows
+
+- **Large files:** the HTTP/3 lead holds with 4 workers: 1.70x at 100 KiB
+  and 1.23x at 1 MiB, with lower p99 latency.
+- **Proxy:** the HTTP/3 proxy turns from a single-core miss (0.62x) into a
+  1.39x win. nginx's HTTP/3 proxy scales worse than cpp-apache's here.
+- **HTTP/1.1 at 1 KiB** stays at 0.75x, as on one core.
+- **HTTP/3 at 1 KiB is not established either way.** Both servers sped up
+  together from trial to trial (cpp-apache 233k to 382k req/s, nginx 98k
+  to 443k), so the host's state, not the server, set the level. The paired
+  ratio per trial was 2.38, 1.53, 0.78, 0.74 and 0.86. nginx also failed
+  11, 89 and 102 requests in its last three trials (below the 0.01% that
+  invalidates a run); cpp-apache failed none.
+- **PHP** is bound by php-fpm, as on one core.
+- **Scaling** from the single-core run (a different session; only the
+  shape compares):
+  - cpp-apache: HTTP/3 100 KiB 2.7x, proxy 3.4x, HTTP/1.1 1 KiB 2.1x.
+  - nginx: 2.9x, 1.5x and 2.0x.
+  - Neither reaches 4x on this host. Profiles put about 28% of samples in
+    the kernel's wake-up path (`_raw_spin_unlock_irqrestore`), as
+    cross-CPU wake-ups are expensive under Hyper-V.
+- **Heterogeneous CPUs:** the host (Core Ultra 7 255H) mixes P- and E-cores,
+  and WSL does not expose which CPU is which. Pinning cannot give both
+  servers the same core types, and the paired, randomized order only
+  averages that out.
+
+### Harness note
+
+In this run nginx's first trial of a workload sometimes recorded no CPU
+time. Its master accepts connections before it forks the workers, so the
+process list was read too early. Requests per second were unaffected, and
+the medians above exclude the missing values. The harness now waits for the
+workers and reads the process list after the warm-up.
+
 ## Next
 
 - **The 1 KiB gap** (h3, h1 and proxy). The profile shows:
@@ -125,7 +184,8 @@ and re-verified with the interop and conformance gates (doc 23 section 8):
   - QPACK encoding at about 11%;
   - path resolution syscalls at about 11%;
   - `SendBuf::write` and stream-set updates.
-- **Proxy:** profile the drop from 0.80x to 0.62x.
-- **Multicore:** `SO_REUSEPORT` with CID routing on Linux, and a dispatcher
-  on Windows. Then rerun this suite against nginx with `worker_processes`
-  set to the same number of workers.
+- **Single-core proxy:** profile the drop from 0.80x to 0.62x (with 4 workers it is 1.39x).
+- **HTTP/3 1 KiB with 4 workers:** a run on a quieter host, or bare-metal
+  Linux, to settle the ratio.
+- **Scaling:** measure on a host where cross-CPU wake-ups are cheap, and at
+  8 or more workers.

@@ -20,6 +20,9 @@ Dart QUIC stack are tracked separately in
 | A10 | Medium | CGI / FastCGI | `X_User` becomes `HTTP_X_USER` just like `X-User`, so clients can forge fields a front end strips or sets |
 | A11 | Medium | CGI / FastCGI | Request bodies without Content-Length (chunked HTTP/1.1, HTTP/3) reach PHP empty: no `CONTENT_LENGTH`, so `$_POST` and `php://input` are empty |
 | A12 | Low | CGI / FastCGI | A client that aborts an upload leaves the script running on a truncated body that it treats as complete |
+| A13 | High | HTTP/3 workers (Linux) | With several workers (the default), a client whose address changes (NAT rebinding) loses its connection: the kernel picks another worker's socket, which drops the packets |
+| A14 | High | HTTP/3 reload (Linux) | A "zero-downtime" reload moves about half of the established HTTP/3 connections to new workers that do not know them, so they time out |
+| A15 | Medium | HTTP/3 workers (Windows) | Every worker binds the UDP port with `SO_REUSEADDR`: one socket receives all datagrams (the other workers serve no HTTP/3), and the port is open to hijacking |
 
 ## A1. PHP source disclosure through Windows name aliases
 
@@ -227,6 +230,68 @@ and the application may act on half a form.
 **cpp-apache:** a client that goes away kills the CGI process (and its
 job) or aborts the FastCGI request, so the script never sees a truncated
 body as complete.
+
+## HTTP/3 workers (A13-A15)
+
+**Location:** `lib/src/supervisor.dart` (`ServerSupervisor`: `--workers`
+isolates, default `Platform.numberOfProcessors`; `reload()` on SIGHUP) and
+`lib/src/http3/h3_php_server.dart` (`start()` binds the UDP port in every
+isolate with `reuseAddress: true, reusePort: !Platform.isWindows`;
+`_onSocketEvent` looks the DCID up in the isolate's own `_sessions` and
+otherwise calls `_acceptNewSession`, which drops anything but an Initial).
+Server connection IDs are random, so nothing in a packet says which isolate
+owns it. `bin/dart_apache.dart --http3` runs this unified server under the
+supervisor.
+
+The evidence is a probe of the socket behaviour each defect depends on, 4
+sockets bound as dart-apache binds them and 200 client sockets sending one
+datagram each: `tools/repro/reuseport_probe.py` (Linux, `python3`) and
+`tools/repro/dart_reuse_probe.dart` (`dart run ... 4`).
+
+### A13. NAT rebinding breaks connections (Linux)
+
+`SO_REUSEPORT` hashes the 4-tuple: the same source port always reached the
+same socket (200/200), but after each client moved to a new source port
+144/200 reached a different socket. For dart-apache, that isolate has no
+session for the DCID and the packet is a short header, so it is dropped
+without a stateless reset. The connection hangs until its idle timeout,
+even though the code comment says a migrating client "stays on the same
+session" (true only with one worker). NAT rebinding is routine for mobile
+and CGNAT clients.
+
+**cpp-apache:** the worker that accepts a connection encodes its index in
+the server connection ID, and a worker that receives another worker's
+packets forwards them to it (README, Workers). The interop gate changes a
+client's port 12 times on one connection with 4 workers; with forwarding
+disabled the gate fails with a timeout.
+
+### A14. Reload drops HTTP/3 connections (Linux)
+
+`reload()` binds a new generation of isolates to the port while the old one
+drains. The new sockets join the reuseport group and the kernel rehashes
+existing flows over all of them: with a second generation of 4 sockets,
+105/200 established flows reached a new-generation socket. Those packets
+are dropped as in A13, so about half of the HTTP/3 connections the reload
+should drain gracefully are lost instead (closing the old sockets at the
+end of the drain moves flows again).
+
+**cpp-apache:** no reload yet. Sprint G's plan is worker generations whose
+connection IDs keep reaching the old workers until they drain (doc 23
+section 5).
+
+### A15. `SO_REUSEADDR` on Windows
+
+Windows does not spread unicast datagrams over sockets that share a port:
+all 200 datagrams reached the first socket, `[200, 0, 0, 0]` (Dart 3.13.4,
+Windows 11). The other workers serve no HTTP/3, so `--workers` does not
+scale HTTP/3 there. It would also break connections if delivery ever
+switched sockets, since each isolate keeps its own sessions. `SO_REUSEADDR`
+also lets another process bind the same port and receive the traffic
+(Microsoft's "Using SO_REUSEADDR and SO_EXCLUSIVEADDRUSE"); not reproduced
+here.
+
+**cpp-apache:** the port is bound with `SO_EXCLUSIVEADDRUSE`, and with
+several workers a dispatcher thread reads it and routes by connection ID.
 
 ## Intentional differences (not defects)
 

@@ -15,6 +15,9 @@
 
 namespace ca {
 
+// Server CIDs route by their first byte (see dispatch.h), so at most 256.
+inline constexpr unsigned kMaxWorkers = 64;
+
 struct Upstream {
   std::string host;
   uint16_t port = 80;
@@ -66,6 +69,9 @@ struct Config {
   std::optional<std::filesystem::path> access_log_file;
   int grace_seconds = 5;
   uint64_t max_requests = 0;  // per connection; 0: unlimited
+  // Event-loop threads. parse_args() defaults to one per logical CPU, as
+  // dart-apache does.
+  unsigned workers = 1;
 
   bool tls_needed() const { return h3 || h1_tls; }
   // Alt-Svc header value, if HTTP/3 is advertised.

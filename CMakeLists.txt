@@ -51,9 +51,11 @@ add_library(ca STATIC
   src/h3_listener.cpp
   src/tls_context.cpp
   src/server.cpp
+  src/dispatch.cpp
 )
 target_include_directories(ca PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
-target_link_libraries(ca PUBLIC cq::cq ssl crypto)
+find_package(Threads REQUIRED)
+target_link_libraries(ca PUBLIC cq::cq ssl crypto Threads::Threads)
 if(WIN32)
   target_link_libraries(ca PUBLIC ws2_32)
   # windows.h must not pull in wincrypt.h, whose X509_NAME and PKCS7_* macros
@@ -81,6 +83,7 @@ if(CA_BUILD_TESTS)
   add_executable(ca_tests
     tests/test_cgi.cpp
     tests/test_config.cpp
+    tests/test_dispatch.cpp
     tests/test_h1.cpp
     tests/test_http.cpp
     tests/test_proxy.cpp

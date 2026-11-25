@@ -73,9 +73,12 @@ bool would_block(int err) noexcept;
 std::string error_text(int err);
 bool set_nonblocking(socket_t s) noexcept;
 // A bound UDP or TCP (listening) socket for `address`:`port`. "::" listens on
-// IPv6 and IPv4.
-std::expected<Socket, std::string> bind_udp(const std::string& address, uint16_t port);
-std::expected<Socket, std::string> listen_tcp(const std::string& address, uint16_t port, int backlog = 512);
+// IPv6 and IPv4. `reuse_port` (Linux) lets each worker bind its own socket
+// on the port, with the kernel spreading flows across them by 4-tuple; it
+// is ignored elsewhere, where the port stays exclusively owned.
+std::expected<Socket, std::string> bind_udp(const std::string& address, uint16_t port, bool reuse_port = false);
+std::expected<Socket, std::string> listen_tcp(const std::string& address, uint16_t port, int backlog = 512,
+                                              bool reuse_port = false);
 // "1.2.3.4" / "::1" without the port.
 std::string address_text(const sockaddr_storage& a);
 uint16_t address_port(const sockaddr_storage& a);

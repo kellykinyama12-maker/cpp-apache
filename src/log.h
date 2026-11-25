@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <filesystem>
 #include <format>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -50,9 +51,11 @@ class AccessLog {
   ~AccessLog();
   AccessLog(const AccessLog&) = delete;
   AccessLog& operator=(const AccessLog&) = delete;
+  // Safe to call from several workers.
   void write(const AccessEntry& e);
 
  private:
+  std::mutex mu_;
   std::FILE* out_ = nullptr;
   bool owned_ = false;
 };

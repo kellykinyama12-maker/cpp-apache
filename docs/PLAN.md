@@ -21,13 +21,13 @@ HTTPS/1.1 fallback on the same port.
 | PEM certificate chain and key; `--dev` self-signed | SNI with several certificates |
 | Access log (Common Log Format) and error log | Metrics endpoint, qlog |
 | Graceful stop: GOAWAY, drain, deadline | Hot reload, worker generations |
-| One worker, one event loop | Multicore (Windows dispatcher, Linux CID routing) |
+| Multicore: `--workers` event loops, CID routing (Linux `SO_REUSEPORT` plus forwarding, Windows dispatcher) | Connection migration with path validation |
 
 ## Architecture
 
 ```text
-main: Config (CLI flags) -> Server
-  Loop: poll() over the UDP and TCP sockets, plus timers
+main: Config (CLI flags) -> Server -> N Workers (threads), each:
+  Loop: poll() over its UDP and TCP sockets, its inbox, plus timers
     H3Listener (UDP) -- cq::Connection + cq::h3::ServerConnection per client
     H1Listener (TCP) -- AWS-LC SSL + HTTP/1.1 parser per connection
         both produce Exchanges ->
@@ -35,6 +35,8 @@ main: Config (CLI flags) -> Server
        -> Resolver (document root): script mapping?  -> CgiHandler | FastCgiHandler
                                     file/directory?  -> StaticHandler
                                     nothing?         -> front controller | SPA fallback | 404
+Windows with N > 1: a dispatcher thread reads the UDP socket into the
+workers' inboxes by connection ID.
 ```
 
 - **Resolver** maps a URL path onto the document root the way dart-apache
@@ -66,8 +68,10 @@ main: Config (CLI flags) -> Server
 - **Handlers** are state machines driven by the loop: no thread or task per
   request. Static files are read in bounded chunks as stream credit allows.
   The proxy streams both directions with bounded buffers.
-- **Ownership:** everything belongs to the one loop; sockets and handles are
-  RAII.
+- **Ownership:** everything belongs to one worker's loop; sockets and
+  handles are RAII. Workers share only the configuration, the TLS identity
+  and the logs, and exchange nothing but datagrams (the bounded inboxes).
+  See the README's Workers section for the routing rules.
 
 ## Command line (compatible with dart-apache where it overlaps)
 
@@ -77,7 +81,9 @@ Alt-Svc), `--https`, `--advertise-h3=`, `--idle-timeout=`, `--max-body=`,
 `--proxy=/prefix=http://host:port[,http://host2:port]` (repeatable),
 `--spa`, `--spa-fallback=`, `--no-access-log`, `--directory-index=a,b`,
 `--php-cgi=PATH` (`.php` through CGI), `--php-fpm=host:port` (`.php`
-through FastCGI) and `--front-controller=/index.php`.
+through FastCGI), `--front-controller=/index.php` and `--workers=N`
+(default: one per logical CPU, as in dart-apache; `0` or `auto` also mean
+that).
 
 cpp-apache only: `--h3-only` (no TCP listener), `--grace-seconds=`,
 `--max-requests=` (GOAWAY after N requests per connection),
@@ -101,7 +107,9 @@ only, so PHP source is never served by accident.
 | B | HTTPS/1.1 over TCP (AWS-LC libssl), HTTP/1.1 parser, keep-alive, limits, `Alt-Svc` | curl or Python over HTTPS/1.1; Edge *without* forced QUIC discovers and switches to h3 |
 | C | Reverse proxy, upstream pool, streaming, header policy | Proxy tests against a local upstream over both transports, including large and slow bodies and cancellation |
 | D | CGI/1.1 and FastCGI handlers, script mappings, PATH_INFO, front controller | php-cgi and php-fpm (and a non-PHP CGI script) over both transports: environment, uploads, headers, redirects, errors, cancellation; dart-apache CGI golden responses |
-| E | Multicore, IOCP/epoll, reload, caches, Linux build, NGINX benchmarks (doc 23 section 3) | Per-workload NGINX report: [BENCHMARKS.md](BENCHMARKS.md) (single core so far) |
+| E | Linux build, profiling-driven optimization, PMTU discovery, NGINX benchmarks (doc 23 section 3) | Per-workload NGINX report: [BENCHMARKS.md](BENCHMARKS.md) (single core) |
+| F | Multicore: `--workers`, connection-ID routing, Linux `SO_REUSEPORT` with cross-worker forwarding, Windows UDP dispatcher | NAT-rebinding and multi-connection interop with 4 workers on Windows and Linux, TSan and ASan clean; multicore NGINX comparison |
+| G | Reload with worker generations, caches (open-file, hot responses), IOCP/epoll | Reload under load keeps HTTP/3 connections (old CIDs reach old workers); cache parity in the NGINX comparison |
 
 Correctness first: every sprint ends with interop and conformance runs before
 any optimization.

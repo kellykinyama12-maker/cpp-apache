@@ -515,23 +515,17 @@ void H1Listener::Conn::process(cq::Instant now) {
   }
 }
 
-H1Listener::H1Listener(const Config& config, const TlsContext* tls, AccessLog& access_log, Services& services)
-    : config_(config), tls_(tls), access_log_(access_log), services_(services) {}
+H1Listener::H1Listener(const Config& config, const TlsContext* tls, AccessLog& access_log, Services& services,
+                       std::shared_ptr<net::Socket> listener)
+    : config_(config), tls_(tls), access_log_(access_log), services_(services), listener_(std::move(listener)) {}
 
 H1Listener::~H1Listener() = default;
-
-std::expected<void, std::string> H1Listener::open() {
-  auto s = net::listen_tcp(config_.address, config_.port);
-  if (!s) return std::unexpected(s.error());
-  listener_ = std::move(*s);
-  return {};
-}
 
 void H1Listener::accept_all(cq::Instant now) {
   for (int i = 0; i < 64; ++i) {
     sockaddr_storage peer{};
     net::socklen_type len = sizeof(peer);
-    net::Socket s(::accept(listener_.get(), reinterpret_cast<sockaddr*>(&peer), &len));
+    net::Socket s(::accept(listener_->get(), reinterpret_cast<sockaddr*>(&peer), &len));
     if (!s.valid()) return;
     if (conns_.size() >= kMaxConnections || !net::set_nonblocking(s.get())) continue;  // closed
     int on = 1;
@@ -552,9 +546,9 @@ void H1Listener::accept_all(cq::Instant now) {
 void H1Listener::add_pollfds(std::vector<net::pollfd_t>& fds) {
   poll_base_ = fds.size();
   polled_.clear();
-  if (listener_.valid()) {
+  if (listener_) {
     net::pollfd_t p{};
-    p.fd = listener_.get();
+    p.fd = listener_->get();
     p.events = POLLIN;
     fds.push_back(p);
   }
@@ -571,7 +565,7 @@ void H1Listener::add_pollfds(std::vector<net::pollfd_t>& fds) {
 
 void H1Listener::on_poll(const std::vector<net::pollfd_t>& fds, cq::Instant now) {
   size_t i = poll_base_;
-  if (listener_.valid()) {
+  if (listener_) {
     if (fds[i].revents & POLLIN) accept_all(now);
     ++i;
   }

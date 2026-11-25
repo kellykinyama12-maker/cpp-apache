@@ -414,6 +414,53 @@ async def aioquic_checks(port: int):
     print("PASS aioquic: static semantics (27 requests)")
 
 
+async def multicore_h3_checks(port: int):
+    """Connections spread over the workers, and a client whose address
+    changes (NAT rebinding) still reaches the worker that owns its
+    connection: on Linux the kernel picks a socket by 4-tuple, so the
+    receiving worker must forward by connection ID; on Windows the
+    dispatcher routes by it."""
+    async def one(i):
+        async with connect("127.0.0.1", port, configuration=client_config(), create_protocol=Client) as c:
+            for _ in range(3):
+                h, b = await c.request("/hello.txt")
+                expect(h[b":status"] == b"200" and b == b"hello from cpp-apache\n", f"connection {i}: {h}")
+    await asyncio.gather(*(one(i) for i in range(32)))
+
+    loop = asyncio.get_running_loop()
+    rebound = []
+    try:
+        async with connect("127.0.0.1", port, configuration=client_config(), create_protocol=Client) as c:
+            for i in range(12):
+                path, want = ("/1mb.bin", pattern(1000000)) if i % 4 == 0 else ("/hello.txt", None)
+                h, b = await c.request(path)
+                expect(h[b":status"] == b"200" and (want is None or b == want),
+                       f"request {i} after {i} address changes: {h.get(b':status')}, {len(b)} bytes")
+                # A new local port, as a NAT rebinding would give; the
+                # protocol sends on the newest transport.
+                s = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM)
+                s.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
+                s.bind(("::", 0))
+                t, _ = await loop.create_datagram_endpoint(lambda: c, sock=s)
+                rebound.append(t)
+    finally:
+        for t in rebound:
+            t.close()
+    print("PASS multicore: 32 concurrent connections, 12 client address changes on one connection")
+
+
+def multicore_log_checks(log_path: str):
+    with open(log_path, errors="replace") as f:
+        stats = [tuple(map(int, m)) for m in
+                 re.findall(r"worker (\d+): HTTP/3: (\d+) connections, (\d+) datagrams forwarded", f.read())]
+    busy = [w for w, conns, _ in stats if conns > 0]
+    forwarded = sum(fw for _, _, fw in stats)
+    expect(len(busy) >= 2, f"connections on {len(busy)} worker(s): {stats}")
+    if sys.platform.startswith("linux"):
+        expect(forwarded > 0, f"no datagram was forwarded to its owner: {stats}")
+    print(f"PASS multicore log: connections on {len(busy)} of {len(stats)} workers, {forwarded} datagrams forwarded")
+
+
 def h1_exchange(port: int, raw: bytes, tls: bool = True, expect_close: bool = False, timeout: float = 10) -> bytes:
     """Sends `raw` on a fresh connection and returns everything read until
     the server closes (or, unless expect_close, until `timeout`)."""
@@ -929,10 +976,11 @@ def main() -> int:
     up = Upstream()
     proxy_args = [f"--proxy=/api=http://127.0.0.1:{up.port}", f"--proxy=/down=http://127.0.0.1:{closed_tcp_port()}"]
     try:
-        proc, log = start(args.server, port, root, os.path.join(work, "server.log"), "--http3",
+        proc, log = start(args.server, port, root, os.path.join(work, "server.log"), "--http3", "--workers=4",
                           f"--tls-cert={cert}", f"--tls-key={key}", *proxy_args)
         procs.append((proc, log))
         asyncio.run(aioquic_checks(port))
+        asyncio.run(multicore_h3_checks(port))
         asyncio.run(proxy_h3_checks(port, up))
         h1_checks(port, True, f'h3=":{port}"; ma=86400'.encode())
         proxy_h1_checks(port, True, up)
@@ -955,8 +1003,11 @@ def main() -> int:
             fpm = subprocess.Popen([php_cgi, "-b", f"127.0.0.1:{backend_port}"], env=fpm_env,
                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             procs.append((fpm, open(os.devnull, "w")))
+            # php-cgi -b is one process serving one connection at a time, and
+            # each worker keeps its own pooled connection: pool x workers must
+            # not exceed the backend's children.
             procs.append(start(args.server, fcgi_port, php_root, os.path.join(work, "fastcgi.log"), *php_args,
-                               f"--php-fpm=127.0.0.1:{backend_port}", "--fastcgi-pool=1"))
+                               f"--php-fpm=127.0.0.1:{backend_port}", "--fastcgi-pool=1", "--workers=1"))
             asyncio.run(script_h3_checks(fcgi_port, "fastcgi"))
             script_h1_checks(fcgi_port, "fastcgi", work)
             for name in ("cgi.log", "fastcgi.log"):
@@ -983,6 +1034,8 @@ def main() -> int:
             ok = h3spec(args.h3spec_wsl, port)
         if ok:
             asyncio.run(shutdown_check(proc, port))
+            log.flush()
+            multicore_log_checks(os.path.join(work, "server.log"))
     except Exception as e:  # noqa: BLE001
         print(f"FAIL: {type(e).__name__}: {e}")
         traceback.print_exc()

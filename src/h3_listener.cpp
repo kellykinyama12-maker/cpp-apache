@@ -20,7 +20,6 @@ namespace ca {
 
 namespace {
 
-constexpr size_t kCidLen = 8;
 constexpr size_t kMaxDatagram = 1472;  // 1500-byte MTU less IPv4 and UDP headers
 // Datagrams per recvmmsg/sendmmsg call; connections are served after each
 // received batch, so one burst of ACKs yields one round of sends.
@@ -132,9 +131,10 @@ class H3Listener::H3Exchange : public Exchange {
 };
 
 H3Listener::H3Listener(const Config& config, const cq::tls::ServerConfig& tls, AccessLog& access_log,
-                       Services& services)
-    : config_(config), tls_(tls), access_log_(access_log), services_(services),
-      rx_(kBatch * kSlot), tx_(kMaxFlush * kMaxDatagram), rx_from_(kBatch), tx_len_(kMaxFlush) {
+                       Services& services, H3Ingress ingress)
+    : config_(config), tls_(tls), access_log_(access_log), services_(services), ingress_(std::move(ingress)),
+      outgoing_(ingress_.peers.size()), rx_(kBatch * kSlot), tx_(kMaxFlush * kMaxDatagram), rx_from_(kBatch),
+      tx_len_(kMaxFlush) {
   params_.initial_max_data = 16 << 20;
   params_.initial_max_stream_data_bidi_local = 1 << 20;
   params_.initial_max_stream_data_bidi_remote = 1 << 20;
@@ -150,13 +150,6 @@ H3Listener::H3Listener(const Config& config, const cq::tls::ServerConfig& tls, A
 
 H3Listener::~H3Listener() = default;
 
-std::expected<void, std::string> H3Listener::open() {
-  auto s = net::bind_udp(config_.address, config_.port);
-  if (!s) return std::unexpected(s.error());
-  sock_ = std::move(*s);
-  return {};
-}
-
 size_t H3Listener::connections() const { return unique_sessions().size(); }
 
 std::vector<std::shared_ptr<H3Listener::Session>> H3Listener::unique_sessions() const {
@@ -168,6 +161,7 @@ std::vector<std::shared_ptr<H3Listener::Session>> H3Listener::unique_sessions() 
 }
 
 void H3Listener::on_readable(Instant now) {
+  if (!ingress_.reads_socket) return;
   // Bounded so timers and other sockets get a turn.
   for (int round = 0; round < 8; ++round) {
     size_t got = 0;
@@ -181,14 +175,14 @@ void H3Listener::on_readable(Instant now) {
       msgs[i].msg_hdr.msg_name = &rx_from_[i];
       msgs[i].msg_hdr.msg_namelen = sizeof(sockaddr_storage);
     }
-    const int n = recvmmsg(sock_.get(), msgs.data(), kBatch, MSG_DONTWAIT, nullptr);
+    const int n = recvmmsg(ingress_.socket->get(), msgs.data(), kBatch, MSG_DONTWAIT, nullptr);
     if (n < 0) {
       const int err = net::last_error();
       if (!net::would_block(err)) log_warn("udp recvmmsg: {}", net::error_text(err));
     }
     for (int i = 0; i < n; ++i) {
       if (msgs[i].msg_len == 0 || (msgs[i].msg_hdr.msg_flags & MSG_TRUNC)) continue;  // larger than we allow
-      on_datagram(cq::MutBytes(rx_.data() + static_cast<size_t>(i) * kSlot, msgs[i].msg_len), rx_from_[i],
+      on_received(cq::MutBytes(rx_.data() + static_cast<size_t>(i) * kSlot, msgs[i].msg_len), rx_from_[i],
                   static_cast<net::socklen_type>(msgs[i].msg_hdr.msg_namelen), now);
     }
     got = n > 0 ? static_cast<size_t>(n) : 0;
@@ -196,8 +190,8 @@ void H3Listener::on_readable(Instant now) {
     for (; got < kBatch; ++got) {
       sockaddr_storage from{};
       net::socklen_type from_len = sizeof(from);
-      const auto n = recvfrom(sock_.get(), reinterpret_cast<char*>(rx_.data()), static_cast<int>(kSlot), 0,
-                              reinterpret_cast<sockaddr*>(&from), &from_len);
+      const auto n = recvfrom(ingress_.socket->get(), reinterpret_cast<char*>(rx_.data()), static_cast<int>(kSlot),
+                              0, reinterpret_cast<sockaddr*>(&from), &from_len);
       if (n < 0) {
         const int err = net::last_error();
         // WSAEMSGSIZE: larger than we allow; dropped.
@@ -206,19 +200,52 @@ void H3Listener::on_readable(Instant now) {
         break;
       }
       if (n == 0) continue;
-      on_datagram(cq::MutBytes(rx_.data(), static_cast<size_t>(n)), from, from_len, now);
+      on_received(cq::MutBytes(rx_.data(), static_cast<size_t>(n)), from, from_len, now);
     }
 #endif
-    // Serve and flush every connection the batch touched.
-    std::vector<std::shared_ptr<Session>> touched;
-    touched.swap(dirty_);
-    for (const auto& s : touched) {
-      s->dirty = false;
-      serve(*s, now);
-      flush(s, now);
-    }
+    notify_forwarded();
+    serve_dirty(now);
     if (got < kBatch) return;
   }
+}
+
+void H3Listener::on_received(cq::MutBytes dgram, const sockaddr_storage& from, net::socklen_type from_len,
+                             Instant now) {
+  // Packets of a connection another worker owns (its client's address
+  // changed, so the kernel picked another socket) go to that worker.
+  if (const auto owner = datagram_owner(dgram, ingress_.workers); owner && *owner != ingress_.worker) {
+    outgoing_[*owner].add(dgram, from, from_len);
+    ++stats_.forwarded;
+    return;
+  }
+  on_datagram(dgram, from, from_len, now);
+}
+
+void H3Listener::notify_forwarded() {
+  for (size_t w = 0; w < outgoing_.size(); ++w) {
+    if (outgoing_[w].empty()) continue;
+    ingress_.peers[w]->push(outgoing_[w]);
+    ingress_.peers[w]->notify();
+  }
+}
+
+void H3Listener::serve_dirty(Instant now) {
+  // Serve and flush every connection the batch touched.
+  std::vector<std::shared_ptr<Session>> touched;
+  touched.swap(dirty_);
+  for (const auto& s : touched) {
+    s->dirty = false;
+    serve(*s, now);
+    flush(s, now);
+  }
+}
+
+void H3Listener::on_inbox(Instant now) {
+  if (!ingress_.inbox) return;
+  ingress_.inbox->take(inbound_);
+  // Routed by the owner's CID or by the dispatcher, so handled here.
+  for (const auto& i : inbound_.items) on_datagram(inbound_.data(i), i.from, i.from_len, now);
+  serve_dirty(now);
 }
 
 void H3Listener::on_datagram(cq::MutBytes dgram, const sockaddr_storage& from, net::socklen_type from_len,
@@ -257,7 +284,7 @@ void H3Listener::on_datagram(cq::MutBytes dgram, const sockaddr_storage& from, n
 std::shared_ptr<H3Listener::Session> H3Listener::accept(const cq::wire::Header& h, const sockaddr_storage& from,
                                                         net::socklen_type from_len) {
   std::array<uint8_t, kCidLen> scid{};
-  if (!cq::crypto::random_bytes(scid)) return nullptr;
+  if (!make_server_cid(scid, ingress_.worker, ingress_.workers)) return nullptr;
   auto conn = cq::Connection::accept(h.version, h.dcid.bytes(), scid, tls_, params_);
   if (!conn) {
     log_warn("quic accept failed: {}", cq::to_string(conn.error()));
@@ -274,6 +301,7 @@ std::shared_ptr<H3Listener::Session> H3Listener::accept(const cq::wire::Header& 
   s->self = s;
   s->cids = {cid_key(scid), cid_key(h.dcid.bytes())};
   for (const auto& k : s->cids) sessions_[k] = s;
+  ++stats_.accepted;
   return s;
 }
 
@@ -418,7 +446,7 @@ void H3Listener::send_datagrams(const Session& s, size_t n) {
     i = j;
   }
   for (size_t sent = 0; sent < m;) {
-    const int r = sendmmsg(sock_.get(), msgs.data() + sent, static_cast<unsigned>(m - sent), MSG_DONTWAIT);
+    const int r = sendmmsg(ingress_.socket->get(), msgs.data() + sent, static_cast<unsigned>(m - sent), MSG_DONTWAIT);
     if (r > 0) {
       sent += static_cast<size_t>(r);
       continue;
@@ -439,7 +467,7 @@ void H3Listener::send_datagrams(const Session& s, size_t n) {
 #else
   size_t off = 0;
   for (size_t i = 0; i < n; ++i) {
-    sendto(sock_.get(), reinterpret_cast<const char*>(tx_.data() + off), static_cast<int>(tx_len_[i]), 0,
+    sendto(ingress_.socket->get(), reinterpret_cast<const char*>(tx_.data() + off), static_cast<int>(tx_len_[i]), 0,
            reinterpret_cast<const sockaddr*>(&s.peer), s.peer_len);
     off += tx_len_[i];
   }
@@ -514,7 +542,7 @@ void H3Listener::send_version_negotiation(cq::Bytes dgram, const sockaddr_storag
   const uint32_t versions[] = {cq::kVersion1, cq::kVersion2};
   std::array<uint8_t, 600> out{};
   if (auto n = cq::wire::write_version_negotiation(scid, dcid, versions, 0x40, out)) {
-    sendto(sock_.get(), reinterpret_cast<const char*>(out.data()), static_cast<int>(*n), 0,
+    sendto(ingress_.socket->get(), reinterpret_cast<const char*>(out.data()), static_cast<int>(*n), 0,
            reinterpret_cast<const sockaddr*>(&from), from_len);
   }
 }

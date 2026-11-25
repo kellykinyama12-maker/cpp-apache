@@ -5,9 +5,10 @@ Runs on Linux after tools/bench/setup.sh (h2load with HTTP/3 and nginx with
 http_v3_module, both on AWS-LC) and tools/linux_build.sh (cpp-apache):
 
   python3 tools/bench/bench.py [--workloads a,b] [--trials 5] [--duration 60]
-                               [--out DIR]
+                               [--workers N] [--out DIR]
 
-Both servers run one worker pinned to one CPU, with access logs off, the same
+Both servers run the same number of workers (one by default) confined to
+the same CPUs, with access logs off, the same
 certificate and the same files; backends (nginx for the proxy workload,
 php-fpm for PHP) and the h2load client get their own CPUs. In each trial the
 two servers run in random order. Reported per workload: successful req/s,
@@ -41,9 +42,25 @@ CPP_APACHE = os.environ.get("CA_SERVER", os.path.join(HOME, "ca-linux/cpp-apache
 PHP_FPM = shutil.which("php-fpm8.3") or shutil.which("php-fpm")
 
 # CPU placement (16 CPUs on the reference machine): servers, client, backends.
-SERVER_CPU = os.environ.get("CA_SERVER_CPU", "2")
-CLIENT_CPUS = os.environ.get("CA_CLIENT_CPUS", "8-11")
-BACKEND_CPUS = os.environ.get("CA_BACKEND_CPUS", "4-6")
+# One worker: server CPU 2, client 8-11 (4 h2load threads), backends 4-6.
+# N workers (--workers): servers 0..N-1, backends the next four, client 8-15
+# with 8 threads. CA_* variables override either.
+WORKERS = 1
+SERVER_CPU = CLIENT_CPUS = BACKEND_CPUS = ""
+CLIENT_THREADS = 4
+
+
+def place(workers: int):
+    global WORKERS, SERVER_CPU, CLIENT_CPUS, BACKEND_CPUS, CLIENT_THREADS
+    WORKERS = workers
+    if workers == 1:
+        server, client, backends, threads = "2", "8-11", "4-6", 4
+    else:
+        server, client, backends, threads = f"0-{workers - 1}", "8-15", f"{workers}-{workers + 3}", 8
+    SERVER_CPU = os.environ.get("CA_SERVER_CPU", server)
+    CLIENT_CPUS = os.environ.get("CA_CLIENT_CPUS", client)
+    BACKEND_CPUS = os.environ.get("CA_BACKEND_CPUS", backends)
+    CLIENT_THREADS = int(os.environ.get("CA_CLIENT_THREADS", threads))
 
 WORKLOADS = {
     # name: (protocol, path, h2load args)
@@ -122,7 +139,7 @@ class Backends:
         self.origin_port = free_port()
         conf = os.path.join(work, "origin.conf")
         with open(conf, "w") as f:
-            f.write(f"""worker_processes 2;
+            f.write(f"""worker_processes {max(2, WORKERS)};
 pid {work}/origin.pid;
 error_log {work}/origin-error.log warn;
 events {{ worker_connections 4096; }}
@@ -158,7 +175,7 @@ daemonize = no
 listen = 127.0.0.1:{port}
 listen.backlog = 4096
 pm = static
-pm.max_children = 4
+pm.max_children = {4 * WORKERS}
 pm.max_requests = 0
 user = {os.environ.get('USER', 'root')}
 """)
@@ -182,7 +199,7 @@ class CppApache:
     def __init__(self, work, root, backends):
         self.port = free_port()
         args = [CPP_APACHE, f"--root={root}", "--address=127.0.0.1", f"--port={self.port}", "--http3",
-                f"--tls-cert={work}/cert.pem", f"--tls-key={work}/key.pem", "--no-access-log",
+                f"--tls-cert={work}/cert.pem", f"--tls-key={work}/key.pem", "--no-access-log", f"--workers={WORKERS}",
                 f"--proxy=/api=http://127.0.0.1:{backends.origin_port}"]
         if backends.fpm:
             args += [f"--php-fpm=127.0.0.1:{backends.fpm_ports['cpp-apache']}", "--fastcgi-pool=4"]
@@ -222,8 +239,9 @@ class Nginx:
       include {BENCH}/nginx/conf/fastcgi_params;
       fastcgi_param SCRIPT_FILENAME $document_root$fastcgi_script_name;
     }}"""
+        reuse = " reuseport" if WORKERS > 1 else ""
         with open(conf, "w") as f:
-            f.write(f"""worker_processes 1;
+            f.write(f"""worker_processes {WORKERS};
 pid {work}/nginx.pid;
 error_log {work}/nginx-error.log warn;
 events {{ worker_connections 8192; }}
@@ -237,7 +255,7 @@ http {{
   upstream php {{ server 127.0.0.1:{backends.fpm_ports.get('nginx', 1)}; keepalive 4; }}
   server {{
     listen 127.0.0.1:{self.port} quic reuseport;
-    listen 127.0.0.1:{self.port} ssl;
+    listen 127.0.0.1:{self.port} ssl{reuse};
     ssl_certificate {work}/cert.pem;
     ssl_certificate_key {work}/key.pem;
     ssl_protocols TLSv1.3;
@@ -254,6 +272,11 @@ http {{
         self.proc = subprocess.Popen(["taskset", "-c", SERVER_CPU, NGINX, "-c", conf, "-p", work, "-g", "daemon off;"],
                                      stderr=subprocess.DEVNULL)
         wait_port(self.port)
+        # The master listens before it forks the workers; CPU time is read
+        # from the worker processes, so wait for them.
+        end = time.monotonic() + 10
+        while len(children(self.proc.pid)) < WORKERS and time.monotonic() < end:
+            time.sleep(0.05)
 
     def pids(self):
         return [self.proc.pid, *children(self.proc.pid)]
@@ -300,11 +323,11 @@ def parse_h2load(out: str) -> dict:
 def run_h2load(server, workload, duration, warmup):
     proto, path, extra = WORKLOADS[workload]
     url = f"https://127.0.0.1:{server.port}{path}"
-    args = ["taskset", "-c", CLIENT_CPUS, H2LOAD, "-t", "4", "-D", str(duration), f"--warm-up-time={warmup}", *extra]
+    args = ["taskset", "-c", CLIENT_CPUS, H2LOAD, "-t", str(CLIENT_THREADS), "-D", str(duration), f"--warm-up-time={warmup}", *extra]
     args += ["--alpn-list=h3"] if proto == "h3" else ["--h1"]
-    pids = server.pids()
     p = subprocess.Popen([*args, url], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     time.sleep(warmup)
+    pids = server.pids()
     cpu0, t0 = cpu_seconds(pids), time.monotonic()
     out, _ = p.communicate(timeout=duration + warmup + 60)
     cpu1, t1 = cpu_seconds(pids), time.monotonic()
@@ -364,7 +387,10 @@ def main() -> int:
     ap.add_argument("--out", default=os.path.join(BENCH, "results"))
     ap.add_argument("--mtu", type=int, default=1500,
                     help="loopback MTU during the run (an Ethernet path; 0 leaves it alone)")
+    ap.add_argument("--workers", type=int, default=1,
+                    help="workers per server (cpp-apache --workers, nginx worker_processes)")
     args = ap.parse_args()
+    place(args.workers)
     workloads = [w for w in args.workloads.split(",") if w]
     for w in workloads:
         if w not in WORKLOADS:
@@ -392,7 +418,9 @@ def main() -> int:
         meta = {"date": datetime.datetime.now(datetime.timezone.utc).isoformat(),
                 "h2load": subprocess.run([H2LOAD, "--version"], capture_output=True, text=True).stdout.strip(),
                 "kernel": os.uname().release, "cpus": os.cpu_count(),
-                "placement": {"server": SERVER_CPU, "client": CLIENT_CPUS, "backends": BACKEND_CPUS},
+                "placement": {"server": SERVER_CPU, "client": CLIENT_CPUS, "backends": BACKEND_CPUS,
+                              "client_threads": CLIENT_THREADS},
+                "workers": WORKERS,
                 "trials": args.trials, "duration_s": args.duration, "warmup_s": args.warmup}
         for w in workloads:
             # Fresh servers per workload, so one workload cannot affect the next.

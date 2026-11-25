@@ -24,10 +24,11 @@ namespace ca {
 
 class H1Listener {
  public:
-  // `tls` is null for plain HTTP.
-  H1Listener(const Config& config, const TlsContext* tls, AccessLog& access_log, Services& services);
+  // `tls` is null for plain HTTP. `listener` is this worker's listening
+  // socket, or one that every worker polls (Windows).
+  H1Listener(const Config& config, const TlsContext* tls, AccessLog& access_log, Services& services,
+             std::shared_ptr<net::Socket> listener);
   ~H1Listener();
-  std::expected<void, std::string> open();
 
   // Adds the listening socket and every connection to `fds` (with the
   // events each needs) and remembers where they start.
@@ -48,7 +49,7 @@ class H1Listener {
   const TlsContext* tls_;
   AccessLog& access_log_;
   Services& services_;
-  net::Socket listener_;
+  std::shared_ptr<net::Socket> listener_;
   std::list<std::unique_ptr<Conn>> conns_;
   size_t poll_base_ = 0;
   std::vector<Conn*> polled_;

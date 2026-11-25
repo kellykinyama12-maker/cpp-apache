@@ -65,6 +65,7 @@ AccessLog::~AccessLog() {
 void AccessLog::write(const AccessEntry& e) {
   if (!out_) return;
   const std::string line = format_access(e) + "\n";
+  std::lock_guard lock(mu_);
   std::fputs(line.c_str(), out_);
   std::fflush(out_);
 }

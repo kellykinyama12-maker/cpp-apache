@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <charconv>
 #include <map>
+#include <thread>
 
 #include "fsutil.h"
 #include "http.h"
@@ -223,9 +224,16 @@ std::expected<Config, std::string> parse_args(std::span<const std::string_view> 
   if (auto e = number("proxy-timeout", c.proxy_timeout_seconds)) return std::unexpected(*e);
   if (c.idle_timeout_seconds <= 0 || c.grace_seconds < 0 || c.proxy_timeout_seconds <= 0)
     return std::unexpected("timeouts must be positive");
-  if (auto it = values.find("workers"); it != values.end() && it->second != "1") {
-    return std::unexpected("--workers: only 1 worker is supported so far");
+  if (auto it = values.find("workers"); it != values.end() && it->second != "auto") {
+    auto v = to_number<unsigned>(it->second);
+    if (!v || *v > kMaxWorkers) {
+      return std::unexpected("bad --workers (want 1-" + std::to_string(kMaxWorkers) + " or auto): " + it->second);
+    }
+    c.workers = *v;
+  } else {
+    c.workers = 0;
   }
+  if (c.workers == 0) c.workers = std::clamp(std::thread::hardware_concurrency(), 1u, kMaxWorkers);
 
   for (const auto& spec : proxies) {
     // --proxy=/prefix=http://host:port[,http://host2:port]
@@ -333,12 +341,13 @@ std::string usage() {
   --cgi-dir=/cgi-bin         every file under this URL path is a CGI program
   --front-controller=/index.php   route requests for missing files here
   --cgi-timeout=SECONDS      default 60
-  --fastcgi-pool=N           keep up to N connections per FastCGI backend
+  --fastcgi-pool=N           keep up to N connections per FastCGI backend, per worker
                              (FCGI_KEEP_CONN; N must not exceed its workers).
                              Default 0: a new connection per request
   --idle-timeout=SECONDS     default 120
   --max-body=BYTES           default 10485760
   --max-requests=N           GOAWAY after N requests per connection
+  --workers=N|auto           event-loop threads (default auto: one per CPU)
   --grace-seconds=N          shutdown drain deadline (default 5)
   --access-log=FILE | --no-access-log   default: stdout
 )";

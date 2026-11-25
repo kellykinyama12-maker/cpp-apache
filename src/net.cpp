@@ -92,7 +92,7 @@ bool set_nonblocking(socket_t s) noexcept {
 
 namespace {
 
-std::expected<Socket, std::string> bound(const std::string& address, uint16_t port, int type) {
+std::expected<Socket, std::string> bound(const std::string& address, uint16_t port, int type, bool reuse_port) {
   addrinfo hints{};
   hints.ai_family = AF_UNSPEC;
   hints.ai_socktype = type;
@@ -116,11 +116,24 @@ std::expected<Socket, std::string> bound(const std::string& address, uint16_t po
   // process steal it).
   int on = 1;
   setsockopt(s.get(), SOL_SOCKET, SO_EXCLUSIVEADDRUSE, reinterpret_cast<const char*>(&on), sizeof(on));
+  (void)reuse_port;
 #else
   if (type == SOCK_STREAM) {
     int on = 1;
     setsockopt(s.get(), SOL_SOCKET, SO_REUSEADDR, &on, sizeof(on));
   }
+#ifdef SO_REUSEPORT
+  // Only sockets of the same user may join the group (Linux).
+  if (reuse_port) {
+    int on = 1;
+    if (setsockopt(s.get(), SOL_SOCKET, SO_REUSEPORT, &on, sizeof(on)) != 0) {
+      freeaddrinfo(res);
+      return std::unexpected("SO_REUSEPORT: " + error_text(last_error()));
+    }
+  }
+#else
+  (void)reuse_port;
+#endif
 #endif
   const int rc = ::bind(s.get(), res->ai_addr, static_cast<socklen_type>(res->ai_addrlen));
   freeaddrinfo(res);
@@ -131,8 +144,8 @@ std::expected<Socket, std::string> bound(const std::string& address, uint16_t po
 
 }  // namespace
 
-std::expected<Socket, std::string> bind_udp(const std::string& address, uint16_t port) {
-  auto s = bound(address, port, SOCK_DGRAM);
+std::expected<Socket, std::string> bind_udp(const std::string& address, uint16_t port, bool reuse_port) {
+  auto s = bound(address, port, SOCK_DGRAM, reuse_port);
   if (!s) return s;
 #ifdef _WIN32
   // Otherwise an ICMP port-unreachable from one client fails the next
@@ -160,8 +173,9 @@ std::expected<Socket, std::string> bind_udp(const std::string& address, uint16_t
   return s;
 }
 
-std::expected<Socket, std::string> listen_tcp(const std::string& address, uint16_t port, int backlog) {
-  auto s = bound(address, port, SOCK_STREAM);
+std::expected<Socket, std::string> listen_tcp(const std::string& address, uint16_t port, int backlog,
+                                              bool reuse_port) {
+  auto s = bound(address, port, SOCK_STREAM, reuse_port);
   if (!s) return s;
   if (::listen(s->get(), backlog) != 0) return std::unexpected("listen: " + error_text(last_error()));
   return s;

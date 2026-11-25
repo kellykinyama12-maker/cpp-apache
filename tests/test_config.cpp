@@ -65,8 +65,12 @@ TEST_CASE("Config rejects unknown and unsupported options", "[config]") {
   CHECK_FALSE(parse({"--port=0"}));
   CHECK_FALSE(parse({"--port=70000"}));
   CHECK_FALSE(parse({"stray"}));
-  CHECK_FALSE(parse({"--workers=4"}));
-  CHECK(parse({"--workers=1"}));
+  CHECK_FALSE(parse({"--workers=65"}));
+  CHECK_FALSE(parse({"--workers=two"}));
+  CHECK(parse({"--workers=4"})->workers == 4);
+  CHECK(parse({"--workers=1"})->workers == 1);
+  CHECK(parse({"--workers=auto"})->workers >= 1);
+  CHECK(parse({})->workers == parse({"--workers=0"})->workers);
   CHECK_FALSE(parse({"--root=" + (fs::temp_directory_path() / "cpp-apache-no-such-dir").string()}));
 }
 

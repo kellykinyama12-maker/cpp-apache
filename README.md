@@ -13,7 +13,9 @@ proxying, over HTTP/3 with an HTTPS/1.1 fallback. See [docs/PLAN.md](docs/PLAN.m
 | B | HTTPS/1.1 and plain HTTP/1.1 over TCP, with `Alt-Svc` advertising HTTP/3 | **Done**: pipelining, keep-alive, framing and smuggling checks, Edge discovers h3 |
 | C | Reverse proxy to HTTP/1.1 upstreams over both transports | **Done**: streaming both ways, pooled keep-alive upstreams, failover, timeouts, cancellation |
 | D | CGI/1.1 and FastCGI (php-cgi, php-fpm, any CGI program) | **Done**: php-cgi over CGI and FastCGI, Python CGI, uploads, cancellation, pooled FastCGI |
-| E | Multicore, Linux build, NGINX benchmarks | **In progress**: Linux build (ASan clean), PMTU discovery, single-core benchmarks in [docs/BENCHMARKS.md](docs/BENCHMARKS.md) (h3 100 KiB 1.82x, 1 MiB 1.46x; 1 KiB 0.86x); multicore next |
+| E | Linux build, profiling-driven optimization, PMTU discovery, NGINX benchmarks | **Done**: Linux build (ASan clean), single-core results in [docs/BENCHMARKS.md](docs/BENCHMARKS.md) (h3 100 KiB 1.82x, 1 MiB 1.46x; 1 KiB 0.86x) |
+| F | Multicore: `--workers`, connection-ID routing, Linux `SO_REUSEPORT` forwarding, Windows dispatcher | **Done**: NAT-rebinding interop with 4 workers on Windows and Linux, TSan and ASan clean; with 4 workers each, h3 100 KiB 1.70x, h3 proxy 1.39x, h1 1 KiB 0.76x |
+| G | Reload with worker generations, caches, IOCP/epoll | Next |
 
 ## Transports
 
@@ -168,8 +170,10 @@ cpp-apache.exe --root=C:\sites\x --cgi=.py=python --cgi=.pl=perl --cgi-dir=/cgi-
   - `--fastcgi-pool=N` keeps up to N connections per backend with
     `FCGI_KEEP_CONN`. When all N are busy, requests queue for one.
   - N must not exceed the backend's workers: a php-fpm worker or a
-    `php-cgi -b` process stays with a kept connection. On Windows,
-    `php-cgi -b` is a single worker, so use `--fastcgi-pool=1` there.
+    `php-cgi -b` process stays with a kept connection. The limit is per
+    cpp-apache worker (like nginx's `keepalive`), so N x `--workers` must
+    not exceed them. On Windows, `php-cgi -b` is a single worker, so use
+    `--fastcgi-pool=1 --workers=1` there.
   - `php-cgi -b` exits after 500 requests unless `PHP_FCGI_MAX_REQUESTS=0`
     is set.
 - **Backend failures:** an overloaded backend (`FCGI_OVERLOADED`) gets
@@ -177,6 +181,34 @@ cpp-apache.exe --root=C:\sites\x --cgi=.py=python --cgi=.pl=perl --cgi-dir=/cgi-
 
 See [docs/dart-apache-defects.md](docs/dart-apache-defects.md) A9-A12 for
 the dart-apache CGI defects these choices fix.
+
+## Workers
+
+`--workers=N` runs N event loops on their own threads (default `auto`, one
+per logical CPU, as dart-apache's `--workers` does; at most 64). Each worker
+owns its connections, upstream pool and pooled FastCGI connections; they
+share only the configuration, the TLS identity and the logs.
+
+- **HTTP/3 connection IDs name their worker.** cpp-quiche issues one server
+  connection ID per connection, chosen by the worker that accepts it, and
+  `cid[0] % N` is that worker. Packets that may start a connection
+  (Initial, 0-RTT) carry the client's DCID and go where they arrive.
+- **Linux:** every worker binds its own `SO_REUSEPORT` UDP and TCP sockets,
+  so the kernel spreads flows by 4-tuple. When a client's address changes
+  (NAT rebinding), the kernel may pick another worker's socket; that worker
+  forwards the datagrams to the owner named by the connection ID through a
+  bounded queue (8192 datagrams; more are dropped, as a full socket buffer
+  would drop them).
+- **Windows:** `SO_REUSEADDR` does not spread unicast UDP across sockets (and
+  would let other processes bind the port), so the port stays exclusively
+  owned. A dispatcher thread reads the UDP socket and routes each datagram
+  by connection ID, or by a hash of the peer address for new connections;
+  workers send on the same socket. Workers all poll the one TCP listener.
+- With several workers, each logs at shutdown how many HTTP/3 connections it
+  accepted and how many datagrams it forwarded.
+- Not yet: reload with worker generations, and migration with path
+  validation (cpp-quiche follows a peer's new address without validating
+  it, as before).
 
 ## Build (Windows, WinLibs MinGW GCC; cpp-quiche checked out beside this folder)
 
@@ -190,6 +222,9 @@ Configure with `-DCA_INTEROP_PYTHON=..\cpp-quiche\build\interop-venv\Scripts\pyt
 (a Python with aioquic and cryptography) for the `interop` ctest entry,
 which runs `tools/interop.py` against `--http3` and plain instances:
 - static semantics over HTTP/3 with aioquic;
+- with 4 workers: 32 concurrent connections, and one connection that
+  changes its client port 12 times while it downloads (each worker must
+  have accepted connections; on Linux some datagrams must be forwarded);
 - the reverse proxy against a Python upstream over HTTP/3, HTTPS/1.1 and
   HTTP/1.1: header policy, uploads, a 5 MB download, slow streams, reuse,
   gzip pass-through, 400/404/502, and cancellation;
@@ -207,10 +242,12 @@ which runs `tools/interop.py` against `--http3` and plain instances:
 
 ## Build on Linux (or WSL)
 
-`tools/linux_build.sh [Release|Debug|asan] [ctest args]` copies the Windows
+`tools/linux_build.sh [Release|Debug|asan|tsan] [ctest args]` copies the Windows
 checkout (cpp-apache and cpp-quiche) to `~/ca-linux` and builds it with
 g++-14, CMake and Ninja, then runs ctest. `asan` builds Debug with
-AddressSanitizer and UndefinedBehaviorSanitizer. Set `CA_INTEROP_PYTHON` to a
+AddressSanitizer and UndefinedBehaviorSanitizer; `tsan` builds with
+ThreadSanitizer (it lowers `vm.mmap_rnd_bits` to 28, which TSan needs on
+recent kernels). Set `CA_INTEROP_PYTHON` to a
 Python with aioquic and cryptography to include the interop test (h3spec and
 Edge run from Windows).
 
@@ -260,7 +297,8 @@ src/h1_parser.*    HTTP/1.1 request and response heads, chunked bodies
 src/h1_listener.*  HTTP/1.1 and HTTPS/1.1 over TCP (AWS-LC libssl)
 src/h3_listener.*  HTTP/3 on cpp-quiche
 src/tls_context.*  the TLS identity shared by both transports
-src/server.*       event loop, signals
+src/server.*       setup, workers (one event loop each), signals, the Windows UDP dispatcher
+src/dispatch.*     connection-ID routing, cross-worker datagram queues
 src/net.*, src/fsutil.*, src/pem.*, src/log.*, src/mime.*
 tests/             Catch2 unit tests
 tools/interop.py   aioquic, Edge and h3spec against the built server
