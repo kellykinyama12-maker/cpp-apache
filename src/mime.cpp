@@ -1,5 +1,6 @@
 #include "mime.h"
 
+#include <unordered_map>
 #include <utility>
 
 #include "http.h"
@@ -95,9 +96,19 @@ std::string_view mime_type_for(std::string_view file_name) noexcept {
     return "application/octet-stream";
   }
   const std::string_view ext = file_name.substr(dot);
-  for (const auto& [e, type] : kMime) {
-    if (iequals(e, ext)) return type;
+  // Extensions by lower-cased name, built once.
+  static const auto index = [] {
+    std::unordered_map<std::string_view, std::string_view> m;
+    for (const auto& [e, type] : kMime) m.emplace(e, type);
+    return m;
+  }();
+  char lower[16];
+  if (ext.size() > sizeof(lower)) return "application/octet-stream";
+  for (size_t i = 0; i < ext.size(); ++i) {
+    const char c = ext[i];
+    lower[i] = c >= 'A' && c <= 'Z' ? static_cast<char>(c + 32) : c;
   }
+  if (auto it = index.find(std::string_view(lower, ext.size())); it != index.end()) return it->second;
   return "application/octet-stream";
 }
 

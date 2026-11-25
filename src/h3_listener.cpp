@@ -1,6 +1,7 @@
 #include "h3_listener.h"
 
 #include <algorithm>
+#include <charconv>
 #include <cstring>
 
 #ifdef __linux__
@@ -82,16 +83,23 @@ class H3Listener::H3Exchange : public Exchange {
   bool body_complete() const override { return finished_; }
 
   Status send_head(int status, const Headers& headers, bool end) override {
-    std::vector<cq::h3::Header> h;
+    // Views of the handler's fields: QPACK encodes them without copies.
+    char code[4];
+    const auto c = std::to_chars(code, code + sizeof(code), status);
+    std::string date;
+    std::vector<cq::h3::HeaderRef> h;
     h.reserve(headers.size() + 3);
-    h.push_back({":status", std::to_string(status)});
+    h.push_back({":status", std::string_view(code, static_cast<size_t>(c.ptr - code))});
     for (const auto& [name, value] : headers) {
       if (!connection_specific(name)) h.push_back({name, value});
     }
-    if (!headers.contains("date")) h.push_back({"date", http_date(std::chrono::system_clock::now())});
+    if (!headers.contains("date")) {
+      date = http_date(std::chrono::system_clock::now());
+      h.push_back({"date", date});
+    }
     if (!headers.contains("server")) h.push_back({"server", config_.server_software});
     status_ = status;
-    return s_.h3->send_response(id_, h, end);
+    return s_.h3->send_response(id_, std::span<const cq::h3::HeaderRef>(h), end);
   }
 
   Result<size_t> send_body(Bytes data, bool end) override {

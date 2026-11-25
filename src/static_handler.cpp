@@ -1,5 +1,6 @@
 #include "static_handler.h"
 
+#include <charconv>
 #include <chrono>
 #include <format>
 #include <system_error>
@@ -138,7 +139,16 @@ StaticResponse plan_static(const Config& config, const Request& r, const Resolut
   const uint64_t size = target.info.size;
   const auto sys = SysTime(std::chrono::duration_cast<SysTime::duration>(std::chrono::nanoseconds(target.info.mtime_ns)));
   const SysTime modified = std::chrono::floor<std::chrono::seconds>(sys);
-  const std::string etag = std::format("\"{:x}-{:x}\"", size, static_cast<uint64_t>(target.info.mtime_ns));
+  // "size-mtime" in hex, without std::format (measurable per request). Two
+  // 64-bit hex numbers and three characters always fit.
+  char tag[2 * 16 + 3];
+  char* p = tag;
+  *p++ = '"';
+  p = std::to_chars(p, tag + 17, size, 16).ptr;
+  *p++ = '-';
+  p = std::to_chars(p, p + 16, static_cast<uint64_t>(target.info.mtime_ns), 16).ptr;
+  *p++ = '"';
+  const std::string etag(tag, p);
   const std::string last_modified = http_date(modified);
 
   StaticResponse s;
