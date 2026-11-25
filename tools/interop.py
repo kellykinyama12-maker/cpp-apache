@@ -43,6 +43,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import traceback
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "..", "..", "cpp-quiche", "tools"))
@@ -627,6 +628,7 @@ class Upstream:
     """A threaded HTTP/1.1 keep-alive upstream for the proxy checks."""
 
     BIG = 5 * 1000 * 1000
+    ENDLESS = 1 << 30
 
     def __init__(self):
         import hashlib
@@ -682,6 +684,22 @@ class Upstream:
                               [("content-encoding", "gzip")])
                 elif self.path == "/api/upload":
                     self.send(200, f"{len(body)} {hashlib.sha256(body).hexdigest()}".encode(), "text/plain")
+                elif self.path == "/api/endless":
+                    # Never finishes on its own, so only a proxy that stops
+                    # reading (and closes) can end it; 5 MB would fit in the
+                    # loopback socket buffers and finish before a cancel.
+                    self.send_response(200)
+                    self.send_header("transfer-encoding", "chunked")
+                    self.end_headers()
+                    part = pattern(65536)
+                    try:
+                        for _ in range(Upstream.ENDLESS // len(part)):
+                            self.wfile.write(b"%x\r\n" % len(part) + part + b"\r\n")
+                        self.wfile.write(b"0\r\n\r\n")
+                    except OSError:
+                        with outer.lock:
+                            outer.broken += 1
+                    self.close_connection = True
                 elif self.path in ("/api/big", "/api/slow"):
                     self.send_response(200)
                     self.send_header("transfer-encoding", "chunked")
@@ -776,7 +794,7 @@ async def proxy_h3_checks(port: int, up: Upstream):
         broken = up.broken
         sid = c._quic.get_next_available_stream_id()
         c.h3.send_headers(sid, [(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"localhost"),
-                                (b":path", b"/api/big")], end_stream=True)
+                                (b":path", b"/api/endless")], end_stream=True)
         c.responses[sid] = [None, bytearray()]
         c.waiters[sid] = c._loop.create_future()
         c.transmit()
@@ -784,6 +802,7 @@ async def proxy_h3_checks(port: int, up: Upstream):
             if len(c.responses[sid][1]) > 200000:
                 break
             await asyncio.sleep(0.05)
+        got = len(c.responses[sid][1])
         c._quic.stop_stream(sid, 0x10c)  # H3_REQUEST_CANCELLED
         c.waiters.pop(sid, None)
         c.transmit()
@@ -791,7 +810,8 @@ async def proxy_h3_checks(port: int, up: Upstream):
             if up.broken > broken:
                 break
             await asyncio.sleep(0.1)
-        expect(up.broken > broken, "upstream response stopped after STOP_SENDING")
+        expect(up.broken > broken, "upstream response stopped after STOP_SENDING "
+               f"({got} bytes received before the cancel)")
     print("PASS proxy over HTTP/3: headers, 3 MB upload, 5 MB download, slow stream, parallel, 400/404/502, "
           "cancellation")
 
@@ -847,7 +867,7 @@ def proxy_h1_checks(port: int, tls: bool, up: Upstream):
         ctx.check_hostname = False
         ctx.verify_mode = ssl.CERT_NONE
         sock = ctx.wrap_socket(sock, server_hostname="localhost")
-    sock.sendall(b"GET /api/big HTTP/1.1\r\n" + host + b"\r\n")
+    sock.sendall(b"GET /api/endless HTTP/1.1\r\n" + host + b"\r\n")
     got = 0
     while got < 200000:
         got += len(sock.recv(65536))
@@ -965,6 +985,7 @@ def main() -> int:
             asyncio.run(shutdown_check(proc, port))
     except Exception as e:  # noqa: BLE001
         print(f"FAIL: {type(e).__name__}: {e}")
+        traceback.print_exc()
         ok = False
     finally:
         up.close()

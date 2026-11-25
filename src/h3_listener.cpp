@@ -263,6 +263,12 @@ std::shared_ptr<H3Listener::Session> H3Listener::accept(const cq::wire::Header& 
     log_warn("quic accept failed: {}", cq::to_string(conn.error()));
     return nullptr;
   }
+  // Path MTU discovery up to an Ethernet path: 1500 bytes less the IP and
+  // UDP headers (IPv4 here, including IPv4-mapped peers on "::"; IPv6 has a
+  // 40-byte header).
+  bool v6 = from.ss_family == AF_INET6;
+  if (v6) v6 = !IN6_IS_ADDR_V4MAPPED(&reinterpret_cast<const sockaddr_in6&>(from).sin6_addr);
+  conn->enable_pmtud(v6 ? 1452 : kMaxDatagram);
   auto s = std::make_shared<Session>(Session{std::move(*conn), from, from_len, net::address_text(from), {}, nullptr,
                                              {}, 0, std::nullopt, {}, false, false});
   s->self = s;
@@ -415,6 +421,11 @@ void H3Listener::send_datagrams(const Session& s, size_t n) {
     const int r = sendmmsg(sock_.get(), msgs.data() + sent, static_cast<unsigned>(m - sent), MSG_DONTWAIT);
     if (r > 0) {
       sent += static_cast<size_t>(r);
+      continue;
+    }
+    if (errno == EMSGSIZE) {
+      // Larger than the interface MTU (a PMTU probe): this one is lost.
+      ++sent;
       continue;
     }
     if (errno == EIO && gso_ && sent == 0) {

@@ -7,6 +7,12 @@
 #ifndef SIO_UDP_CONNRESET
 #define SIO_UDP_CONNRESET _WSAIOW(IOC_VENDOR, 12)  // missing from MinGW's headers
 #endif
+#ifndef IP_DONTFRAGMENT
+#define IP_DONTFRAGMENT 14
+#endif
+#ifndef IPV6_DONTFRAG
+#define IPV6_DONTFRAG 14
+#endif
 #else
 #include <cerrno>
 #endif
@@ -138,6 +144,19 @@ std::expected<Socket, std::string> bind_udp(const std::string& address, uint16_t
   int size = 4 << 20;
   setsockopt(s->get(), SOL_SOCKET, SO_RCVBUF, reinterpret_cast<const char*>(&size), sizeof(size));
   setsockopt(s->get(), SOL_SOCKET, SO_SNDBUF, reinterpret_cast<const char*>(&size), sizeof(size));
+  // Never fragment: QUIC path MTU discovery relies on oversized probes being
+  // dropped (RFC 9000 section 14), and fragments hurt everything else.
+#ifdef _WIN32
+  DWORD on = 1;
+  setsockopt(s->get(), IPPROTO_IP, IP_DONTFRAGMENT, reinterpret_cast<const char*>(&on), sizeof(on));
+  setsockopt(s->get(), IPPROTO_IPV6, IPV6_DONTFRAG, reinterpret_cast<const char*>(&on), sizeof(on));
+#elif defined(__linux__)
+  // PROBE: set DF but ignore the cached path MTU, so probes can test it.
+  int probe = IP_PMTUDISC_PROBE;
+  setsockopt(s->get(), IPPROTO_IP, IP_MTU_DISCOVER, &probe, sizeof(probe));
+  int probe6 = IPV6_PMTUDISC_PROBE;
+  setsockopt(s->get(), IPPROTO_IPV6, IPV6_MTU_DISCOVER, &probe6, sizeof(probe6));
+#endif
   return s;
 }
 
