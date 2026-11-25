@@ -1,6 +1,15 @@
 #include "h3_listener.h"
 
 #include <algorithm>
+#include <cstring>
+
+#ifdef __linux__
+#include <cerrno>
+#include <netinet/udp.h>
+#ifndef UDP_SEGMENT
+#define UDP_SEGMENT 103
+#endif
+#endif
 
 #include "cq/crypto/crypto.h"
 #include "cq/wire/packet.h"
@@ -11,6 +20,16 @@ namespace ca {
 namespace {
 
 constexpr size_t kCidLen = 8;
+constexpr size_t kMaxDatagram = 1472;  // 1500-byte MTU less IPv4 and UDP headers
+// Datagrams per recvmmsg/sendmmsg call; connections are served after each
+// received batch, so one burst of ACKs yields one round of sends.
+constexpr size_t kBatch = 32;
+// One datagram per slot; larger than kMaxDatagram so oversized ones are
+// detected (MSG_TRUNC / WSAEMSGSIZE) rather than cut.
+constexpr size_t kSlot = 2048;
+// Datagrams built per flush, and per GSO buffer (the kernel allows 64).
+constexpr size_t kMaxFlush = 64;
+constexpr size_t kMaxGsoSegments = 64;
 // A drained connection closes this long after its last response is
 // acknowledged: closing at once makes Chromium drop responses it has
 // received but not consumed (see cpp-quiche cq_server).
@@ -43,6 +62,7 @@ struct H3Listener::Session {
   std::optional<Instant> drained_at;
   std::weak_ptr<Session> self;
   bool woken = false;
+  bool dirty = false;  // received datagrams since the last serve/flush
 };
 
 class H3Listener::H3Exchange : public Exchange {
@@ -105,7 +125,8 @@ class H3Listener::H3Exchange : public Exchange {
 
 H3Listener::H3Listener(const Config& config, const cq::tls::ServerConfig& tls, AccessLog& access_log,
                        Services& services)
-    : config_(config), tls_(tls), access_log_(access_log), services_(services) {
+    : config_(config), tls_(tls), access_log_(access_log), services_(services),
+      rx_(kBatch * kSlot), tx_(kMaxFlush * kMaxDatagram), rx_from_(kBatch), tx_len_(kMaxFlush) {
   params_.initial_max_data = 16 << 20;
   params_.initial_max_stream_data_bidi_local = 1 << 20;
   params_.initial_max_stream_data_bidi_remote = 1 << 20;
@@ -114,6 +135,9 @@ H3Listener::H3Listener(const Config& config, const cq::tls::ServerConfig& tls, A
   // Control and QPACK streams, plus room for extensions (read and discarded).
   params_.initial_max_streams_uni = 16;
   params_.max_idle_timeout = static_cast<uint64_t>(config.idle_timeout_seconds) * 1000;
+  // Datagrams larger than an Ethernet MTU are never needed, and a bound lets
+  // the receive path use fixed slots.
+  params_.max_udp_payload_size = kMaxDatagram;
 }
 
 H3Listener::~H3Listener() = default;
@@ -136,20 +160,56 @@ std::vector<std::shared_ptr<H3Listener::Session>> H3Listener::unique_sessions() 
 }
 
 void H3Listener::on_readable(Instant now) {
-  std::array<uint8_t, 65536> buf{};
   // Bounded so timers and other sockets get a turn.
-  for (int i = 0; i < 256; ++i) {
-    sockaddr_storage from{};
-    net::socklen_type from_len = sizeof(from);
-    const auto n = recvfrom(sock_.get(), reinterpret_cast<char*>(buf.data()), static_cast<int>(buf.size()), 0,
-                            reinterpret_cast<sockaddr*>(&from), &from_len);
+  for (int round = 0; round < 8; ++round) {
+    size_t got = 0;
+#ifdef __linux__
+    std::array<mmsghdr, kBatch> msgs{};
+    std::array<iovec, kBatch> iov{};
+    for (size_t i = 0; i < kBatch; ++i) {
+      iov[i] = {rx_.data() + i * kSlot, kSlot};
+      msgs[i].msg_hdr.msg_iov = &iov[i];
+      msgs[i].msg_hdr.msg_iovlen = 1;
+      msgs[i].msg_hdr.msg_name = &rx_from_[i];
+      msgs[i].msg_hdr.msg_namelen = sizeof(sockaddr_storage);
+    }
+    const int n = recvmmsg(sock_.get(), msgs.data(), kBatch, MSG_DONTWAIT, nullptr);
     if (n < 0) {
       const int err = net::last_error();
-      if (!net::would_block(err)) log_warn("udp recvfrom: {}", net::error_text(err));
-      return;
+      if (!net::would_block(err)) log_warn("udp recvmmsg: {}", net::error_text(err));
     }
-    if (n == 0) continue;
-    on_datagram(cq::MutBytes(buf.data(), static_cast<size_t>(n)), from, from_len, now);
+    for (int i = 0; i < n; ++i) {
+      if (msgs[i].msg_len == 0 || (msgs[i].msg_hdr.msg_flags & MSG_TRUNC)) continue;  // larger than we allow
+      on_datagram(cq::MutBytes(rx_.data() + static_cast<size_t>(i) * kSlot, msgs[i].msg_len), rx_from_[i],
+                  static_cast<net::socklen_type>(msgs[i].msg_hdr.msg_namelen), now);
+    }
+    got = n > 0 ? static_cast<size_t>(n) : 0;
+#else
+    for (; got < kBatch; ++got) {
+      sockaddr_storage from{};
+      net::socklen_type from_len = sizeof(from);
+      const auto n = recvfrom(sock_.get(), reinterpret_cast<char*>(rx_.data()), static_cast<int>(kSlot), 0,
+                              reinterpret_cast<sockaddr*>(&from), &from_len);
+      if (n < 0) {
+        const int err = net::last_error();
+        // WSAEMSGSIZE: larger than we allow; dropped.
+        if (err == WSAEMSGSIZE) continue;
+        if (!net::would_block(err)) log_warn("udp recvfrom: {}", net::error_text(err));
+        break;
+      }
+      if (n == 0) continue;
+      on_datagram(cq::MutBytes(rx_.data(), static_cast<size_t>(n)), from, from_len, now);
+    }
+#endif
+    // Serve and flush every connection the batch touched.
+    std::vector<std::shared_ptr<Session>> touched;
+    touched.swap(dirty_);
+    for (const auto& s : touched) {
+      s->dirty = false;
+      serve(*s, now);
+      flush(s, now);
+    }
+    if (got < kBatch) return;
   }
 }
 
@@ -180,8 +240,10 @@ void H3Listener::on_datagram(cq::MutBytes dgram, const sockaddr_storage& from, n
     log_warn("quic {}: {} (close code 0x{:x})", s->peer_text, cq::to_string(r.error()),
              s->conn.local_close_code().value_or(0));
   }
-  serve(*s, now);
-  flush(s, now);
+  if (!s->dirty) {
+    s->dirty = true;
+    dirty_.push_back(s);
+  }
 }
 
 std::shared_ptr<H3Listener::Session> H3Listener::accept(const cq::wire::Header& h, const sockaddr_storage& from,
@@ -194,7 +256,7 @@ std::shared_ptr<H3Listener::Session> H3Listener::accept(const cq::wire::Header& 
     return nullptr;
   }
   auto s = std::make_shared<Session>(Session{std::move(*conn), from, from_len, net::address_text(from), {}, nullptr,
-                                             {}, 0, std::nullopt, {}, false});
+                                             {}, 0, std::nullopt, {}, false, false});
   s->self = s;
   s->cids = {cid_key(scid), cid_key(h.dcid.bytes())};
   for (const auto& k : s->cids) sessions_[k] = s;
@@ -289,15 +351,80 @@ void H3Listener::serve(Session& s, Instant now) {
 }
 
 void H3Listener::flush(const std::shared_ptr<Session>& s, Instant now) {
-  std::array<uint8_t, 1500> out{};
-  for (int i = 0; i < 64; ++i) {
-    auto n = s->conn.send(out, now);
-    if (!n) break;
-    // A failed send is a lost packet; QUIC recovery resends.
-    sendto(sock_.get(), reinterpret_cast<const char*>(out.data()), static_cast<int>(*n), 0,
-           reinterpret_cast<const sockaddr*>(&s->peer), s->peer_len);
+  // Up to kMaxFlush datagrams per call, packed back to back in tx_. A failed
+  // send is a lost packet; QUIC recovery resends.
+  size_t n = 0, off = 0;
+  for (; n < kMaxFlush; ++n) {
+    auto len = s->conn.send(cq::MutBytes(tx_.data() + off, kMaxDatagram), now);
+    if (!len) break;
+    tx_len_[n] = *len;
+    off += *len;
   }
+  if (n > 0) send_datagrams(*s, n);
   if (s->conn.closed()) remove(s);
+}
+
+void H3Listener::send_datagrams(const Session& s, size_t n) {
+#ifdef __linux__
+  // Each message is a run of equal-size datagrams (the last may be shorter)
+  // sent as one UDP GSO buffer: the kernel splits it, so the stack is
+  // traversed once per run instead of once per datagram.
+  std::array<mmsghdr, kMaxFlush> msgs{};
+  std::array<iovec, kMaxFlush> iov{};
+  std::array<std::array<char, CMSG_SPACE(sizeof(uint16_t))>, kMaxFlush> ctrl{};
+  size_t m = 0, off = 0;
+  for (size_t i = 0; i < n;) {
+    const size_t seg = tx_len_[i];
+    size_t j = i + 1, bytes = seg;
+    if (gso_) {
+      while (j < n && tx_len_[j] == seg && j - i < kMaxGsoSegments && bytes + seg <= 65000) {
+        bytes += tx_len_[j++];
+      }
+      // A shorter datagram may end the run.
+      if (j < n && tx_len_[j] < seg && j - i < kMaxGsoSegments && bytes + tx_len_[j] <= 65000) bytes += tx_len_[j++];
+    }
+    mmsghdr& h = msgs[m];
+    iov[m] = {tx_.data() + off, bytes};
+    h.msg_hdr.msg_iov = &iov[m];
+    h.msg_hdr.msg_iovlen = 1;
+    h.msg_hdr.msg_name = const_cast<sockaddr_storage*>(&s.peer);
+    h.msg_hdr.msg_namelen = static_cast<socklen_t>(s.peer_len);
+    if (j - i > 1) {
+      h.msg_hdr.msg_control = ctrl[m].data();
+      h.msg_hdr.msg_controllen = ctrl[m].size();
+      cmsghdr* c = CMSG_FIRSTHDR(&h.msg_hdr);
+      c->cmsg_level = SOL_UDP;
+      c->cmsg_type = UDP_SEGMENT;
+      c->cmsg_len = CMSG_LEN(sizeof(uint16_t));
+      const uint16_t size = static_cast<uint16_t>(seg);
+      std::memcpy(CMSG_DATA(c), &size, sizeof(size));
+    }
+    ++m;
+    off += bytes;
+    i = j;
+  }
+  for (size_t sent = 0; sent < m;) {
+    const int r = sendmmsg(sock_.get(), msgs.data() + sent, static_cast<unsigned>(m - sent), MSG_DONTWAIT);
+    if (r > 0) {
+      sent += static_cast<size_t>(r);
+      continue;
+    }
+    if (errno == EIO && gso_ && sent == 0) {
+      // No checksum offload for GSO on this device: plain datagrams from now on.
+      log_warn("udp: GSO not supported here, sending datagrams one by one");
+      gso_ = false;
+      send_datagrams(s, n);
+    }
+    break;  // EAGAIN and other errors: the rest are lost
+  }
+#else
+  size_t off = 0;
+  for (size_t i = 0; i < n; ++i) {
+    sendto(sock_.get(), reinterpret_cast<const char*>(tx_.data() + off), static_cast<int>(tx_len_[i]), 0,
+           reinterpret_cast<const sockaddr*>(&s.peer), s.peer_len);
+    off += tx_len_[i];
+  }
+#endif
 }
 
 void H3Listener::remove(const std::shared_ptr<Session>& s) {

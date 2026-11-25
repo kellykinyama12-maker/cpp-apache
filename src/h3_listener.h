@@ -56,6 +56,8 @@ class H3Listener {
   void start_request(Session& s, cq::h3::Event& ev);
   void resume_all(Session& s);
   void flush(const std::shared_ptr<Session>& s, Instant now);
+  // Sends the first `n` datagrams packed in tx_ (lengths in tx_len_).
+  void send_datagrams(const Session& s, size_t n);
   void remove(const std::shared_ptr<Session>& s);
   void send_version_negotiation(cq::Bytes dgram, const sockaddr_storage& from, net::socklen_type from_len);
   std::vector<std::shared_ptr<Session>> unique_sessions() const;
@@ -68,6 +70,12 @@ class H3Listener {
   net::Socket sock_;
   std::unordered_map<std::string, std::shared_ptr<Session>> sessions_;
   std::vector<std::weak_ptr<Session>> woken_;
+  std::vector<std::shared_ptr<Session>> dirty_;  // received datagrams in the current batch
+  // Datagram slots for batched receive and send.
+  std::vector<uint8_t> rx_, tx_;
+  std::vector<sockaddr_storage> rx_from_;
+  std::vector<size_t> tx_len_;
+  bool gso_ = true;  // Linux UDP GSO, until the kernel refuses it
   bool stopping_ = false;
 };
 

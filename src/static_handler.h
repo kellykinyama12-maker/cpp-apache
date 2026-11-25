@@ -8,13 +8,13 @@
 
 #include <cstdint>
 #include <filesystem>
-#include <fstream>
 #include <memory>
 #include <string>
 #include <vector>
 
 #include "config.h"
 #include "exchange.h"
+#include "fsutil.h"
 #include "resolver.h"
 
 namespace ca {
@@ -24,6 +24,7 @@ struct StaticResponse {
   int status = 500;
   Headers headers;
   std::filesystem::path file;  // body comes from [offset, offset+length) of this file
+  std::shared_ptr<File> handle;  // `file`, already open (from the resolver), if set
   uint64_t offset = 0;
   uint64_t length = 0;
   std::string body;  // or this small generated body
@@ -49,7 +50,8 @@ class StaticHandler : public Handler {
   Resolution resolution_;
   State state_ = State::Start;
   StaticResponse plan_;
-  std::ifstream file_;
+  File file_;
+  uint64_t offset_ = 0;
   uint64_t remaining_ = 0;
   std::vector<uint8_t> buf_;
   size_t buf_off_ = 0;

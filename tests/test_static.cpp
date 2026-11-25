@@ -155,6 +155,31 @@ TEST_CASE("Resolver refuses symlinks that leave the root", "[static]") {
   fs::remove_all(outside, ec);
 }
 
+#ifndef _WIN32
+TEST_CASE("Resolver follows symlinks inside the root by their target", "[static]") {
+  // The Linux fast path (openat2 without symlinks) hands any path with a
+  // symlink to the realpath check, so the target's name still decides.
+  Root root;
+  fs::create_symlink("a.txt", root.dir / "alias.txt");
+  fs::create_symlink("app.php", root.dir / "source.txt");
+  fs::create_directory_symlink("dir", root.dir / "dirlink");
+  auto alias = root.resolve("/alias.txt");
+  CHECK(alias.kind == Kind::File);
+  CHECK(alias.file.filename() == "a.txt");
+  CHECK(alias.info.size == 10);
+  root.config.scripts.clear();
+  CHECK(root.resolve("/source.txt").kind == Kind::Forbidden);  // PHP source behind another name
+  CHECK(root.resolve("/dirlink/").kind == Kind::File);
+  // The fast path keeps the file open for the handler.
+  auto direct = root.resolve("/a.txt");
+  REQUIRE(direct.kind == Kind::File);
+  REQUIRE(direct.handle);
+  char buf[16] = {};
+  CHECK(direct.handle->read_at(2, buf, sizeof(buf)) == 8);
+  CHECK(std::string(buf, 8) == "23456789");
+}
+#endif
+
 TEST_CASE("Resolver finds scripts and PATH_INFO; scripts are never static", "[static]") {
   Root root;
   auto php = root.resolve("/app.php/extra/path");

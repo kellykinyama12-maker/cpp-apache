@@ -4,7 +4,7 @@ These defects were found in `dart-apache` (the Dart web server) while porting
 it to cpp-apache. The Dart code is not changed by the port. Defects in the
 Dart QUIC stack are tracked separately in
 [cpp-quiche/docs/dart-quiche-defects.md](../../cpp-quiche/docs/dart-quiche-defects.md)
-(D1-D28).
+(D1-D29).
 
 | # | Severity | Area | Summary |
 |---|---|---|---|

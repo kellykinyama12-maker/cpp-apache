@@ -95,6 +95,7 @@ std::string to_lower(std::string_view s) {
 
 bool iequals(std::string_view a, std::string_view b) noexcept {
   if (a.size() != b.size()) return false;
+  if (a == b) return true;  // stored names are already lower case
   for (size_t i = 0; i < a.size(); ++i) {
     if (lower_char(a[i]) != lower_char(b[i])) return false;
   }
@@ -169,6 +170,17 @@ std::optional<Target> parse_target(std::string_view target) {
 
 std::string http_date(SysTime t) {
   const int64_t secs = std::chrono::floor<std::chrono::seconds>(t).time_since_epoch().count();
+  // Transports format "now" and responses their Last-Modified on every
+  // request: keep the last two results.
+  struct Slot {
+    int64_t secs = INT64_MIN;
+    std::string text;
+  };
+  thread_local std::array<Slot, 2> cache;
+  thread_local size_t victim = 0;
+  for (const Slot& s : cache) {
+    if (s.secs == secs) return s.text;
+  }
   int64_t days = secs / 86400;
   int64_t rem = secs % 86400;
   if (rem < 0) {
@@ -184,7 +196,11 @@ std::string http_date(SysTime t) {
                 kDays[static_cast<size_t>(wday)].data(), d, kMonths[m - 1].data(), static_cast<long long>(y),
                 static_cast<long long>(rem / 3600), static_cast<long long>(rem / 60 % 60),
                 static_cast<long long>(rem % 60));
-  return buf;
+  Slot& out = cache[victim];
+  victim ^= 1;
+  out.secs = secs;
+  out.text = buf;
+  return out.text;
 }
 
 std::optional<SysTime> parse_http_date(std::string_view s) {

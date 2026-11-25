@@ -7,6 +7,11 @@
 #include "fsutil.h"
 #include "http.h"
 
+#ifdef __linux__
+#include <fcntl.h>
+#include <unistd.h>
+#endif
+
 namespace ca {
 
 namespace fs = std::filesystem;
@@ -84,18 +89,62 @@ Check check_segment(std::string_view s) {
   return Check::Ok;
 }
 
-// The canonical form of `p` if it exists inside the root; nullopt when it
-// does not exist; `escaped` when it resolves outside (symlink, junction).
-std::optional<fs::path> contained(const fs::path& root, const fs::path& p, bool& escaped) {
-  escaped = false;
+// What a path under the root is.
+struct Probe {
+  std::optional<fs::path> path;  // canonical (equal to the lexical path when no symlink was involved)
+  FileInfo info;
+  std::shared_ptr<File> file;    // already open, for regular files found by the fast path
+  bool escaped = false;          // it resolves outside the root (symlink, junction)
+};
+
+#ifdef __linux__
+// The root as a directory descriptor for openat2 (per thread; the root does
+// not change while the server runs).
+int root_fd(const fs::path& root) {
+  thread_local std::string path;
+  thread_local int fd = -1;
+  if (fd < 0 || path != root.native()) {
+    if (fd >= 0) ::close(fd);
+    fd = ::open(root.c_str(), O_PATH | O_DIRECTORY | O_CLOEXEC);
+    path = root.native();
+  }
+  return fd;
+}
+#endif
+
+Probe probe(const fs::path& root, const fs::path& p) {
+  Probe r;
+#ifdef __linux__
+  // Fast path: one openat2 that cannot leave the root and follows no
+  // symlink, so the lexical path is the real one. Paths with symlinks take
+  // the slow path, which applies the same containment rule.
+  const std::string& n = p.native();
+  const std::string& rn = root.native();
+  if (const int dir = root_fd(root); dir >= 0 && n.starts_with(rn) && (n.size() == rn.size() || n[rn.size()] == '/')) {
+    const char* rel = n.size() == rn.size() ? "." : n.c_str() + rn.size() + 1;
+    File f;
+    switch (f.open_beneath(dir, rel, r.info)) {
+      case File::Beneath::Missing: return r;
+      case File::Beneath::Opened:
+        r.path = p;
+        if (f.is_open()) r.file = std::make_shared<File>(std::move(f));
+        return r;
+      case File::Beneath::Fallback: break;
+    }
+  }
+#endif
   auto canon = real_path(p);
-  if (!canon) return std::nullopt;
+  if (!canon) return r;
   const fs::path rel = canon->lexically_relative(root);
   if (rel.empty() || *rel.begin() == "..") {
-    escaped = true;
-    return std::nullopt;
+    r.escaped = true;
+    return r;
   }
-  return canon;
+  const auto info = file_info(*canon);
+  if (!info) return r;
+  r.path = std::move(*canon);
+  r.info = *info;
+  return r;
 }
 
 Resolution kind(Resolution::Kind k) {
@@ -151,14 +200,13 @@ Resolution resolve(const Config& config, std::string_view url_path, std::string_
     const ScriptMapping* script = config.script_for(segments[i]);
     const bool cgi_dir = config.in_cgi_dir(url);
     if (!script && !cgi_dir) continue;
-    bool escaped = false;
-    auto canon = contained(root, candidate, escaped);
-    if (escaped) return kind(Resolution::Kind::Forbidden);
-    std::error_code ec;
-    if (!canon || !fs::is_regular_file(*canon, ec)) continue;
+    const Probe pr = probe(root, candidate);
+    if (pr.escaped) return kind(Resolution::Kind::Forbidden);
+    if (!pr.path || pr.info.type != FileInfo::Type::Regular) continue;
     Resolution r;
     r.kind = Resolution::Kind::Script;
-    r.file = *canon;
+    r.file = *pr.path;
+    r.info = pr.info;
     r.script = script;  // null for a CGI-directory program without a mapping
     r.script_name = url;
     for (size_t j = i + 1; j < segments.size(); ++j) {
@@ -169,12 +217,11 @@ Resolution resolve(const Config& config, std::string_view url_path, std::string_
     return r;
   }
 
-  bool escaped = false;
-  auto canon = contained(root, candidate, escaped);
-  if (escaped) return kind(Resolution::Kind::Forbidden);
-  if (!canon) return kind(Resolution::Kind::NotFound);
-  std::error_code ec;
-  if (fs::is_directory(*canon, ec)) {
+  const Probe pr = probe(root, candidate);
+  if (pr.escaped) return kind(Resolution::Kind::Forbidden);
+  if (!pr.path) return kind(Resolution::Kind::NotFound);
+  const fs::path& canon = *pr.path;
+  if (pr.info.type == FileInfo::Type::Directory) {
     if (!url_path.ends_with('/')) {
       Resolution r;
       r.kind = Resolution::Kind::Redirect;
@@ -184,12 +231,13 @@ Resolution resolve(const Config& config, std::string_view url_path, std::string_
     }
     const std::string dir_url = segments.empty() ? "/" : join_url(segments, segments.size()) + "/";
     for (const std::string& index : config.directory_index) {
-      bool index_escaped = false;
-      auto file = contained(root, *canon / fs::path(std::u8string(index.begin(), index.end())), index_escaped);
-      if (index_escaped) return kind(Resolution::Kind::Forbidden);
-      if (!file || !fs::is_regular_file(*file, ec)) continue;
+      const Probe ip = probe(root, canon / fs::path(std::u8string(index.begin(), index.end())));
+      if (ip.escaped) return kind(Resolution::Kind::Forbidden);
+      if (!ip.path || ip.info.type != FileInfo::Type::Regular) continue;
       Resolution r;
-      r.file = *file;
+      r.file = *ip.path;
+      r.info = ip.info;
+      r.handle = ip.file;
       if (const ScriptMapping* script = config.script_for(index)) {
         r.kind = Resolution::Kind::Script;
         r.script = script;
@@ -204,11 +252,13 @@ Resolution resolve(const Config& config, std::string_view url_path, std::string_
     // No index: like `Options -Indexes`.
     return kind(Resolution::Kind::Forbidden);
   }
-  if (!fs::is_regular_file(*canon, ec)) return kind(Resolution::Kind::Forbidden);
-  if (unmapped_script_source(config, canon->filename().string())) return kind(Resolution::Kind::Forbidden);
+  if (pr.info.type != FileInfo::Type::Regular) return kind(Resolution::Kind::Forbidden);
+  if (unmapped_script_source(config, canon.filename().string())) return kind(Resolution::Kind::Forbidden);
   Resolution r;
   r.kind = Resolution::Kind::File;
-  r.file = *canon;
+  r.file = canon;
+  r.info = pr.info;
+  r.handle = pr.file;
   return r;
 }
 

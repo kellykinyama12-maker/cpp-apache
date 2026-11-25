@@ -134,20 +134,16 @@ StaticResponse plan_static(const Config& config, const Request& r, const Resolut
     case Resolution::Kind::File: break;
   }
 
-  std::error_code ec;
-  const uint64_t size = fs::file_size(target.file, ec);
-  if (ec) return generated(404, r);
-  const auto mtime = fs::last_write_time(target.file, ec);
-  if (ec) return generated(404, r);
-  const auto sys = std::chrono::time_point_cast<std::chrono::system_clock::duration>(
-      std::chrono::file_clock::to_sys(mtime));
+  // Size and time from the resolver's stat: no second look at the file.
+  const uint64_t size = target.info.size;
+  const auto sys = SysTime(std::chrono::duration_cast<SysTime::duration>(std::chrono::nanoseconds(target.info.mtime_ns)));
   const SysTime modified = std::chrono::floor<std::chrono::seconds>(sys);
-  const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(sys.time_since_epoch()).count();
-  const std::string etag = std::format("\"{:x}-{:x}\"", size, static_cast<uint64_t>(ns));
+  const std::string etag = std::format("\"{:x}-{:x}\"", size, static_cast<uint64_t>(target.info.mtime_ns));
   const std::string last_modified = http_date(modified);
 
   StaticResponse s;
   s.file = target.file;
+  s.handle = target.handle;
   s.send_body = r.method != "HEAD";
   auto validators = [&](StaticResponse& out) {
     out.headers.add("etag", etag);
@@ -227,8 +223,8 @@ bool StaticHandler::resume() {
       const bool from_file = plan_.send_body && plan_.body.empty() && plan_.length > 0;
       const bool body = plan_.send_body && (from_file || !plan_.body.empty());
       if (from_file) {
-        file_.open(plan_.file, std::ios::binary);
-        if (!file_ || !file_.seekg(static_cast<std::streamoff>(plan_.offset))) {
+        if (plan_.handle && plan_.handle->is_open()) file_ = std::move(*plan_.handle);
+        if (!file_.is_open() && !file_.open(plan_.file)) {
           log_error("cannot read {}", plan_.file.string());
           plan_ = StaticResponse{};
           plan_.status = 500;
@@ -237,6 +233,7 @@ bool StaticHandler::resume() {
           state_ = State::Done;
           return true;
         }
+        offset_ = plan_.offset;
         remaining_ = plan_.length;
       }
       if (!ex_.send_head(plan_.status, plan_.headers, !body)) {
@@ -285,13 +282,18 @@ bool StaticHandler::fill() {
   const size_t want = static_cast<size_t>(std::min<uint64_t>(remaining_, kChunk));
   buf_.resize(want);
   buf_off_ = 0;
-  if (want == 0) return true;
-  file_.read(reinterpret_cast<char*>(buf_.data()), static_cast<std::streamsize>(want));
-  if (static_cast<size_t>(file_.gcount()) != want) {
-    log_error("{} changed while it was sent", plan_.file.string());
-    return false;
+  size_t got = 0;
+  while (got < want) {
+    const long long n = file_.read_at(offset_ + got, buf_.data() + got, want - got);
+    if (n <= 0) {
+      log_error("{} changed while it was sent", plan_.file.string());
+      return false;
+    }
+    got += static_cast<size_t>(n);
   }
+  offset_ += want;
   remaining_ -= want;
+  if (remaining_ == 0) file_.close();
   return true;
 }
 

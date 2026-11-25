@@ -11,10 +11,12 @@
 //     refused, so a script mapping cannot be bypassed to read its source.
 
 #include <filesystem>
+#include <memory>
 #include <string>
 #include <string_view>
 
 #include "config.h"
+#include "fsutil.h"
 
 namespace ca {
 
@@ -26,6 +28,10 @@ struct Resolution {
   std::string script_name;                // Script: URL path of the script (SCRIPT_NAME)
   std::string path_info;                  // Script: the rest of the URL path (PATH_INFO)
   std::string location;                   // Redirect
+  FileInfo info;                          // File and Script: from the resolver's stat
+  // File: the file, already open, when the resolver opened it to check it
+  // (Linux); otherwise the handler opens `file`.
+  std::shared_ptr<File> handle;
 };
 
 // `url_path` is decoded; `raw_path` and `query` rebuild the redirect target.
