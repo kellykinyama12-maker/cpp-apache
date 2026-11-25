@@ -133,8 +133,8 @@ class H3Listener::H3Exchange : public Exchange {
 H3Listener::H3Listener(const Config& config, const cq::tls::ServerConfig& tls, AccessLog& access_log,
                        Services& services, H3Ingress ingress)
     : config_(config), tls_(tls), access_log_(access_log), services_(services), ingress_(std::move(ingress)),
-      outgoing_(ingress_.peers.size()), rx_(kBatch * kSlot), tx_(kMaxFlush * kMaxDatagram), rx_from_(kBatch),
-      tx_len_(kMaxFlush) {
+      inbox_(&ingress_.router->inbox(ingress_.self)), outgoing_(2 * ingress_.router->workers()),
+      rx_(kBatch * kSlot), tx_(kMaxFlush * kMaxDatagram), rx_from_(kBatch), tx_len_(kMaxFlush) {
   params_.initial_max_data = 16 << 20;
   params_.initial_max_stream_data_bidi_local = 1 << 20;
   params_.initial_max_stream_data_bidi_remote = 1 << 20;
@@ -209,12 +209,27 @@ void H3Listener::on_readable(Instant now) {
   }
 }
 
+std::optional<Owner> H3Listener::forward_to(cq::Bytes dgram) const {
+  Router& r = *ingress_.router;
+  if (const auto owner = datagram_owner(dgram, r.workers())) {
+    // Another worker's connection (its client's address changed, so the
+    // kernel picked another socket, or it predates a reload). A slot with
+    // no worker is a connection that is gone: dropped here.
+    if (*owner != ingress_.self && r.find(*owner)) return owner;
+    return std::nullopt;
+  }
+  // A new connection reaching a generation that is handing over.
+  if (stopping_ && handoff_) {
+    const Owner next{r.current(), ingress_.self.worker};
+    if (next != ingress_.self && r.find(next)) return next;
+  }
+  return std::nullopt;
+}
+
 void H3Listener::on_received(cq::MutBytes dgram, const sockaddr_storage& from, net::socklen_type from_len,
                              Instant now) {
-  // Packets of a connection another worker owns (its client's address
-  // changed, so the kernel picked another socket) go to that worker.
-  if (const auto owner = datagram_owner(dgram, ingress_.workers); owner && *owner != ingress_.worker) {
-    outgoing_[*owner].add(dgram, from, from_len);
+  if (const auto to = forward_to(dgram)) {
+    outgoing_[to->gen * ingress_.router->workers() + to->worker].add(dgram, from, from_len);
     ++stats_.forwarded;
     return;
   }
@@ -222,10 +237,12 @@ void H3Listener::on_received(cq::MutBytes dgram, const sockaddr_storage& from, n
 }
 
 void H3Listener::notify_forwarded() {
-  for (size_t w = 0; w < outgoing_.size(); ++w) {
-    if (outgoing_[w].empty()) continue;
-    ingress_.peers[w]->push(outgoing_[w]);
-    ingress_.peers[w]->notify();
+  const unsigned n = ingress_.router->workers();
+  for (size_t slot = 0; slot < outgoing_.size(); ++slot) {
+    if (outgoing_[slot].empty()) continue;
+    Inbox& to = ingress_.router->inbox(Owner{static_cast<unsigned>(slot / n), static_cast<unsigned>(slot % n)});
+    to.push(outgoing_[slot]);
+    to.notify();
   }
 }
 
@@ -241,10 +258,11 @@ void H3Listener::serve_dirty(Instant now) {
 }
 
 void H3Listener::on_inbox(Instant now) {
-  if (!ingress_.inbox) return;
-  ingress_.inbox->take(inbound_);
-  // Routed by the owner's CID or by the dispatcher, so handled here.
-  for (const auto& i : inbound_.items) on_datagram(inbound_.data(i), i.from, i.from_len, now);
+  inbox_->take(inbound_);
+  // Routed here by owner or by the dispatcher; a new connection that
+  // reached a generation handing over moves on to the current one.
+  for (const auto& i : inbound_.items) on_received(inbound_.data(i), i.from, i.from_len, now);
+  notify_forwarded();
   serve_dirty(now);
 }
 
@@ -284,7 +302,7 @@ void H3Listener::on_datagram(cq::MutBytes dgram, const sockaddr_storage& from, n
 std::shared_ptr<H3Listener::Session> H3Listener::accept(const cq::wire::Header& h, const sockaddr_storage& from,
                                                         net::socklen_type from_len) {
   std::array<uint8_t, kCidLen> scid{};
-  if (!make_server_cid(scid, ingress_.worker, ingress_.workers)) return nullptr;
+  if (!make_server_cid(scid, ingress_.self, ingress_.router->workers())) return nullptr;
   auto conn = cq::Connection::accept(h.version, h.dcid.bytes(), scid, tls_, params_);
   if (!conn) {
     log_warn("quic accept failed: {}", cq::to_string(conn.error()));
@@ -363,25 +381,34 @@ void H3Listener::serve(Session& s, Instant now) {
     return;
   }
   bool want_goaway = stopping_;
-  while (auto ev = s.h3->poll()) {
-    auto it = s.streams.find(ev->stream_id);
-    switch (ev->type) {
-      case cq::h3::Event::Type::Headers:
-        if (ev->trailers) break;  // not used by the handlers yet
-        start_request(s, *ev);
-        if (config_.max_requests && ++s.request_count >= config_.max_requests) want_goaway = true;
-        break;
-      case cq::h3::Event::Type::Data: break;  // handlers read in resume()
-      case cq::h3::Event::Type::Finished:
-        if (it != s.streams.end()) it->second.ex->finished_ = true;
-        break;
-      case cq::h3::Event::Type::Reset:
-        if (it != s.streams.end()) it->second.ex->cancelled_ = true;
-        break;
-      case cq::h3::Event::Type::GoAway: want_goaway = true; break;
+  // Handlers read request bodies in resume(), and reading the last bytes
+  // of a DATA frame can raise Finished or Reset; those must reach the
+  // exchanges now, or a handler waits for a body end it already read and
+  // nothing may wake the connection again (the client is waiting too).
+  for (int round = 0; round < 8; ++round) {
+    bool any = false;
+    while (auto ev = s.h3->poll()) {
+      any = true;
+      auto it = s.streams.find(ev->stream_id);
+      switch (ev->type) {
+        case cq::h3::Event::Type::Headers:
+          if (ev->trailers) break;  // not used by the handlers yet
+          start_request(s, *ev);
+          if (config_.max_requests && ++s.request_count >= config_.max_requests) want_goaway = true;
+          break;
+        case cq::h3::Event::Type::Data: break;  // handlers read in resume()
+        case cq::h3::Event::Type::Finished:
+          if (it != s.streams.end()) it->second.ex->finished_ = true;
+          break;
+        case cq::h3::Event::Type::Reset:
+          if (it != s.streams.end()) it->second.ex->cancelled_ = true;
+          break;
+        case cq::h3::Event::Type::GoAway: want_goaway = true; break;
+      }
     }
+    if (round > 0 && !any) break;
+    resume_all(s);
   }
-  resume_all(s);
   if (want_goaway && !s.h3->goaway_id() && s.h3->goaway()) {
     log_info("h3 {}: GOAWAY {}", s.peer_text, *s.h3->goaway_id());
   }
@@ -521,8 +548,11 @@ std::optional<Instant> H3Listener::next_timeout() const {
   return next;
 }
 
-void H3Listener::begin_shutdown(Instant now) {
+void H3Listener::begin_shutdown(Instant now, bool handoff) {
   stopping_ = true;
+  handoff_ = handoff;
+  // The next generation reads the socket from now on.
+  if (handoff) ingress_.reads_socket = false;
   for (const auto& s : unique_sessions()) {
     serve(*s, now);
     flush(s, now);

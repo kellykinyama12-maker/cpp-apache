@@ -11,12 +11,13 @@
 
 namespace ca {
 
-std::optional<unsigned> datagram_owner(std::span<const uint8_t> d, unsigned workers) noexcept {
-  if (workers <= 1 || d.empty()) return std::nullopt;
+std::optional<Owner> datagram_owner(std::span<const uint8_t> d, unsigned workers) noexcept {
+  if (d.empty() || workers == 0) return std::nullopt;
+  auto owner = [&](uint8_t b) { return Owner{static_cast<unsigned>(b >> 7), (b & 0x7fu) % workers}; };
   if ((d[0] & 0x80) == 0) {
     // Short header: the DCID (ours, kCidLen bytes) follows the first byte.
     if (d.size() < 1 + kCidLen) return std::nullopt;
-    return d[1] % workers;
+    return owner(d[1]);
   }
   if (d.size() < 7) return std::nullopt;
   const uint32_t version = (uint32_t{d[1]} << 24) | (uint32_t{d[2]} << 16) | (uint32_t{d[3]} << 8) | d[4];
@@ -25,17 +26,15 @@ std::optional<unsigned> datagram_owner(std::span<const uint8_t> d, unsigned work
   // client's choice, and other versions get Version Negotiation locally.
   const bool handshake = (version == cq::kVersion1 && type == 2) || (version == cq::kVersion2 && type == 3);
   if (!handshake || d[5] != kCidLen || d.size() < 6 + kCidLen) return std::nullopt;
-  return d[6] % workers;
+  return owner(d[6]);
 }
 
-bool make_server_cid(std::span<uint8_t, kCidLen> cid, unsigned worker, unsigned workers) noexcept {
+bool make_server_cid(std::span<uint8_t, kCidLen> cid, Owner o, unsigned workers) noexcept {
   if (!cq::crypto::random_bytes(cid)) return false;
-  if (workers > 1) {
-    // cid[0] = worker + k * workers for a random k, so cid[0] % workers is
-    // the worker and the byte stays close to uniform.
-    const unsigned slots = 256 / workers;
-    cid[0] = static_cast<uint8_t>(worker + (cid[0] % slots) * workers);
-  }
+  // Low 7 bits: worker + k * workers for a random k, so they stay close to
+  // uniform; bit 7: the generation.
+  const unsigned slots = 128 / workers;
+  cid[0] = static_cast<uint8_t>(((o.gen & 1) << 7) | (o.worker + (cid[0] % slots) * workers));
   return true;
 }
 
@@ -168,6 +167,19 @@ void Inbox::take(DatagramBatch& out) {
   out.clear();
   std::lock_guard lock(mu_);
   std::swap(out, queue_);
+}
+
+Router::Router(unsigned workers) : workers_(workers) {
+  for (auto& g : slots_) g = std::make_unique<Slot[]>(workers);
+}
+
+std::expected<void, std::string> Router::open() {
+  for (auto& g : slots_) {
+    for (unsigned i = 0; i < workers_; ++i) {
+      if (auto r = g[i].inbox->open(); !r) return r;
+    }
+  }
+  return {};
 }
 
 }  // namespace ca

@@ -20,7 +20,7 @@ HTTPS/1.1 fallback on the same port.
 | Reverse proxy: longest prefix, round-robin upstreams, streaming bodies, pooled HTTP/1.1 upstream connections, hop-by-hop and `X-Forwarded-*` policy | HTTPS upstreams, health checks |
 | PEM certificate chain and key; `--dev` self-signed | SNI with several certificates |
 | Access log (Common Log Format) and error log | Metrics endpoint, qlog |
-| Graceful stop: GOAWAY, drain, deadline | Hot reload, worker generations |
+| Graceful stop: GOAWAY, drain, deadline; reload with worker generations | Respawning a crashed worker (threads, not processes) |
 | Multicore: `--workers` event loops, CID routing (Linux `SO_REUSEPORT` plus forwarding, Windows dispatcher) | Connection migration with path validation |
 
 ## Architecture
@@ -86,6 +86,7 @@ through FastCGI), `--front-controller=/index.php` and `--workers=N`
 that).
 
 cpp-apache only: `--h3-only` (no TCP listener), `--grace-seconds=`,
+`--reload=PID` (make a running server reload; it also reloads on SIGHUP),
 `--max-requests=` (GOAWAY after N requests per connection),
 `--access-log=FILE`, `--proxy-timeout=` (upstream connect and inactivity),
 `--fastcgi-pool=N` (FCGI_KEEP_CONN connections per backend; default 0, one
@@ -109,7 +110,8 @@ only, so PHP source is never served by accident.
 | D | CGI/1.1 and FastCGI handlers, script mappings, PATH_INFO, front controller | php-cgi and php-fpm (and a non-PHP CGI script) over both transports: environment, uploads, headers, redirects, errors, cancellation; dart-apache CGI golden responses |
 | E | Linux build, profiling-driven optimization, PMTU discovery, NGINX benchmarks (doc 23 section 3) | Per-workload NGINX report: [BENCHMARKS.md](BENCHMARKS.md) (single core) |
 | F | Multicore: `--workers`, connection-ID routing, Linux `SO_REUSEPORT` with cross-worker forwarding, Windows UDP dispatcher | NAT-rebinding and multi-connection interop with 4 workers on Windows and Linux, TSan and ASan clean; multicore NGINX comparison |
-| G | Reload with worker generations, caches (open-file, hot responses), IOCP/epoll | Reload under load keeps HTTP/3 connections (old CIDs reach old workers); cache parity in the NGINX comparison |
+| G | Reload with worker generations (SIGHUP, `--reload=PID`), certificate and access log reopened, sockets kept | Reload under load keeps HTTP/3 connections (old CIDs reach old workers) on Windows and Linux |
+| H | Caches (open-file, hot responses), IOCP/epoll | Cache parity in the NGINX comparison |
 
 Correctness first: every sprint ends with interop and conformance runs before
 any optimization.

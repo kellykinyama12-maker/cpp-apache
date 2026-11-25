@@ -449,6 +449,65 @@ async def multicore_h3_checks(port: int):
     print("PASS multicore: 32 concurrent connections, 12 client address changes on one connection")
 
 
+def trigger_reload(server_exe: str, proc: subprocess.Popen):
+    if os.name == "nt":
+        subprocess.run([server_exe, f"--reload={proc.pid}"], check=True, timeout=10)
+    else:
+        proc.send_signal(signal.SIGHUP)
+
+
+def peer_certificate(port: int) -> bytes:
+    ctx = ssl.create_default_context()
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE
+    with socket.create_connection(("127.0.0.1", port), timeout=10) as s:
+        with ctx.wrap_socket(s, server_hostname="localhost") as t:
+            return t.getpeercert(binary_form=True)
+
+
+async def reload_checks(server_exe: str, proc: subprocess.Popen, port: int, rot: str, log_path: str):
+    """A reload keeps the connections it drains (dart-apache A14): requests in
+    flight on 8 connections over 4 workers finish, each connection gets
+    GOAWAY, and new connections reach the new generation, with the
+    certificate read again and the access log reopened."""
+    import contextlib
+    before = peer_certificate(port)
+    async with contextlib.AsyncExitStack() as stack:
+        clients = [await stack.enter_async_context(
+            connect("127.0.0.1", port, configuration=client_config(), create_protocol=Client)) for _ in range(8)]
+        for c in clients:
+            h, _ = await c.request("/hello.txt")
+            expect(h[b":status"] == b"200", "request before the reload")
+        inflight = [asyncio.ensure_future(c.request("/api/slow")) for c in clients]
+        await asyncio.sleep(0.4)
+        # A renewed certificate and (POSIX: Windows cannot rename a log the
+        # server has open) a rotated access log, then the reload.
+        make_certificate(rot)
+        if os.name != "nt":
+            os.replace(log_path, log_path + ".1")
+        trigger_reload(server_exe, proc)
+        results = await asyncio.gather(*inflight, return_exceptions=True)
+        done = sum(1 for r in results if not isinstance(r, BaseException) and r[1] == pattern(30000))
+        expect(done == 8, f"{done}/8 requests in flight survived the reload: {results!r:.300}")
+        for _ in range(50):
+            if all(c.goaway_ids for c in clients):
+                break
+            await asyncio.sleep(0.1)
+        expect(all(c.goaway_ids for c in clients), "GOAWAY on every drained connection")
+    async with connect("127.0.0.1", port, configuration=client_config(), create_protocol=Client) as c:
+        h, b = await c.request("/hello.txt")
+        expect(h[b":status"] == b"200", "new connection after the reload")
+    expect(peer_certificate(port) != before, "the new generation serves the renewed certificate")
+    for _ in range(50):
+        if os.path.exists(log_path) and "/hello.txt" in open(log_path, errors="replace").read():
+            break
+        await asyncio.sleep(0.1)
+    expect(os.path.exists(log_path) and "/hello.txt" in open(log_path, errors="replace").read(),
+           "requests after the reload go to the reopened access log")
+    print("PASS reload: 8 in-flight requests on 4 workers finish with GOAWAY, renewed certificate, "
+          "reopened access log")
+
+
 def multicore_log_checks(log_path: str):
     with open(log_path, errors="replace") as f:
         stats = [tuple(map(int, m)) for m in
@@ -823,6 +882,12 @@ async def proxy_h3_checks(port: int, up: Upstream):
         blob = os.urandom(3 * 1000 * 1000)
         h, b = await c.request("/api/upload", method="POST", body=blob)
         expect(b == f"{len(blob)} {hashlib.sha256(blob).hexdigest()}".encode(), f"3 MB upload: {b[:80]!r}")
+        # Back to back: the body's end is often read inside the handler, and
+        # was once noticed only when another packet came (a 20 s stall).
+        for i in range(10):
+            blob = os.urandom(1000 * 1000)
+            h, b = await c.request("/api/upload", method="POST", body=blob)
+            expect(b == f"{len(blob)} {hashlib.sha256(blob).hexdigest()}".encode(), f"upload {i} of 10")
         h, b = await c.request("/api/big")
         expect(h[b":status"] == b"200" and b == pattern(Upstream.BIG), f"5 MB chunked download ({len(b)} bytes)")
         t0 = time.monotonic()
@@ -984,6 +1049,16 @@ def main() -> int:
         asyncio.run(proxy_h3_checks(port, up))
         h1_checks(port, True, f'h3=":{port}"; ma=86400'.encode())
         proxy_h1_checks(port, True, up)
+        rot = os.path.join(work, "rot")
+        os.makedirs(rot)
+        rcert, rkey, _ = make_certificate(rot)
+        reload_port = free_ports()
+        reload_log = os.path.join(work, "reload-access.log")
+        reload_proc = start(args.server, reload_port, root, os.path.join(work, "reload.log"), "--http3",
+                            "--workers=4", f"--tls-cert={rcert}", f"--tls-key={rkey}", f"--access-log={reload_log}",
+                            *proxy_args)
+        procs.append(reload_proc)
+        asyncio.run(reload_checks(args.server, reload_proc[0], reload_port, rot, reload_log))
         plain_port = free_ports()
         procs.append(start(args.server, plain_port, root, os.path.join(work, "plain.log"), "--idle-timeout=2",
                            *proxy_args))

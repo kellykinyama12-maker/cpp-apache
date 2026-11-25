@@ -4,19 +4,23 @@
 // that carry datagrams between workers.
 //
 // cpp-quiche issues one server connection ID per connection (the SCID
-// chosen in H3Listener::accept), so the owning worker is encoded in its
-// first byte: worker = cid[0] % workers. Packets that start a connection
-// (Initial, 0-RTT) carry a client-chosen DCID instead; they go to the worker
-// the kernel picked (Linux SO_REUSEPORT, stable per 4-tuple) or to a hash of
-// the peer address (the Windows dispatcher). Either way every later packet
-// of the connection names its owner, so a client whose address changes (NAT
-// rebinding) still reaches it.
+// chosen in H3Listener::accept), so the owner is encoded in its first byte:
+// bit 7 is the worker generation's parity (a reload starts the next
+// generation while the previous one drains) and the low 7 bits modulo the
+// worker count are the worker. Packets that start a connection (Initial,
+// 0-RTT) carry a client-chosen DCID instead; they go to the current
+// generation, to the worker the kernel picked (Linux SO_REUSEPORT, stable
+// per 4-tuple) or to a hash of the peer address (the Windows dispatcher).
+// Every later packet of the connection names its owner, so a client whose
+// address changes (NAT rebinding), and a connection that outlives a reload,
+// still reach it.
 
 #include <array>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <expected>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <span>
@@ -29,13 +33,19 @@ namespace ca {
 
 inline constexpr size_t kCidLen = 8;
 
-// The worker that owns the connection a datagram belongs to, or nullopt for
-// a datagram that may start a new connection (or is not QUIC at all): those
-// are handled where they arrive, or routed by peer address.
-std::optional<unsigned> datagram_owner(std::span<const uint8_t> dgram, unsigned workers) noexcept;
+// A worker: its generation's parity (0 or 1) and its index.
+struct Owner {
+  unsigned gen = 0;
+  unsigned worker = 0;
+  bool operator==(const Owner&) const = default;
+};
 
-// A random server connection ID that routes to `worker`.
-bool make_server_cid(std::span<uint8_t, kCidLen> cid, unsigned worker, unsigned workers) noexcept;
+// The owner named by a datagram's connection ID, or nullopt for a datagram
+// that may start a new connection (or is not QUIC at all).
+std::optional<Owner> datagram_owner(std::span<const uint8_t> dgram, unsigned workers) noexcept;
+
+// A random server connection ID that routes to `owner`.
+bool make_server_cid(std::span<uint8_t, kCidLen> cid, Owner owner, unsigned workers) noexcept;
 
 // The worker for a new connection from `peer` (stable per address and port).
 unsigned peer_worker(const sockaddr_storage& peer, unsigned workers) noexcept;
@@ -101,6 +111,40 @@ class Inbox {
   std::atomic<bool> signalled_{false};
   std::atomic<uint64_t> received_{0}, dropped_{0};
   Waker waker_;
+};
+
+// Every worker slot (two generations of `workers`) with its inbox, which
+// lives as long as the router, and which generation takes new connections.
+// Thread-safe: workers and the dispatcher route through it while the
+// supervisor starts and retires generations.
+class Router {
+ public:
+  explicit Router(unsigned workers);
+  std::expected<void, std::string> open();
+  unsigned workers() const noexcept { return workers_; }
+
+  Inbox& inbox(Owner o) noexcept { return *slot(o).inbox; }
+  // The inbox of a running worker, or null if that slot has none.
+  Inbox* find(Owner o) noexcept {
+    Slot& s = slot(o);
+    return s.active.load(std::memory_order_acquire) ? s.inbox.get() : nullptr;
+  }
+  void set_active(Owner o, bool active) noexcept { slot(o).active.store(active, std::memory_order_release); }
+
+  // The parity of the generation that accepts new connections.
+  unsigned current() const noexcept { return current_.load(std::memory_order_acquire); }
+  void set_current(unsigned gen) noexcept { current_.store(gen & 1, std::memory_order_release); }
+
+ private:
+  struct Slot {
+    std::unique_ptr<Inbox> inbox = std::make_unique<Inbox>();
+    std::atomic<bool> active{false};
+  };
+  Slot& slot(Owner o) noexcept { return slots_[o.gen & 1][o.worker]; }
+
+  unsigned workers_;
+  std::array<std::unique_ptr<Slot[]>, 2> slots_;
+  std::atomic<unsigned> current_{0};
 };
 
 }  // namespace ca

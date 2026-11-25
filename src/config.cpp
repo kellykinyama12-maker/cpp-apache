@@ -45,7 +45,7 @@ constexpr std::string_view kValueOptions[] = {
     "address", "port", "root", "server-name", "tls-cert", "tls-key", "advertise-h3", "idle-timeout",
     "max-body", "proxy", "spa-fallback", "access-log", "grace-seconds", "max-requests", "directory-index",
     "workers", "alt-svc-max-age", "php-cgi", "php-fpm", "front-controller", "cgi", "cgi-dir", "fastcgi",
-    "cgi-timeout", "proxy-timeout", "fastcgi-pool",
+    "cgi-timeout", "proxy-timeout", "fastcgi-pool", "reload",
 };
 // Options that may be given more than once.
 constexpr std::string_view kRepeatable[] = {"proxy", "cgi", "cgi-dir", "fastcgi"};
@@ -234,6 +234,11 @@ std::expected<Config, std::string> parse_args(std::span<const std::string_view> 
     c.workers = 0;
   }
   if (c.workers == 0) c.workers = std::clamp(std::thread::hardware_concurrency(), 1u, kMaxWorkers);
+  if (auto it = values.find("reload"); it != values.end()) {
+    auto v = to_number<unsigned long>(it->second);
+    if (!v || *v == 0) return std::unexpected("bad --reload (want a process ID): " + it->second);
+    c.reload_pid = *v;
+  }
 
   for (const auto& spec : proxies) {
     // --proxy=/prefix=http://host:port[,http://host2:port]
@@ -348,6 +353,8 @@ std::string usage() {
   --max-body=BYTES           default 10485760
   --max-requests=N           GOAWAY after N requests per connection
   --workers=N|auto           event-loop threads (default auto: one per CPU)
+  --reload=PID               make that server reload (new workers, certificate and
+                             access log reopened; on POSIX also SIGHUP), then exit
   --grace-seconds=N          shutdown drain deadline (default 5)
   --access-log=FILE | --no-access-log   default: stdout
 )";

@@ -31,16 +31,13 @@ using Clock = std::chrono::steady_clock;
 
 // Where a worker's HTTP/3 datagrams come from and go to.
 struct H3Ingress {
-  unsigned worker = 0;
-  unsigned workers = 1;
+  Owner self;
   // Sends always use it. It is read here unless a dispatcher thread reads
-  // it (Windows with several workers), in which case it is shared.
+  // it (Windows with several workers); a draining generation stops reading.
   std::shared_ptr<net::Socket> socket;
   bool reads_socket = true;
-  // Datagrams other threads route to this worker (null with one worker),
-  // and every worker's inbox by index, for forwarding.
-  Inbox* inbox = nullptr;
-  std::vector<Inbox*> peers;
+  // Every worker's inbox, including this one's.
+  Router* router = nullptr;
 };
 
 struct H3Stats {
@@ -53,12 +50,11 @@ class H3Listener {
   H3Listener(const Config& config, const cq::tls::ServerConfig& tls, AccessLog& access_log, Services& services,
              H3Ingress ingress);
   ~H3Listener();
-  // The socket to poll for datagrams, or kInvalid when a dispatcher reads it.
+  // The socket to poll for datagrams, or kInvalid when it is not read here.
   net::socket_t socket() const noexcept {
     return ingress_.reads_socket ? ingress_.socket->get() : net::kInvalid;
   }
-  // The inbox to poll, or kInvalid with one worker.
-  net::socket_t inbox_fd() const noexcept { return ingress_.inbox ? ingress_.inbox->fd() : net::kInvalid; }
+  net::socket_t inbox_fd() const noexcept { return inbox_->fd(); }
 
   void on_readable(Instant now);
   // Datagrams routed here by other threads.
@@ -68,7 +64,10 @@ class H3Listener {
   // Resumes the handlers that called Exchange::wake().
   void run_woken(Instant now);
   std::optional<Instant> next_timeout() const;
-  void begin_shutdown(Instant now);
+  // Stops new connections and drains. `handoff`: a reload, so the next
+  // generation takes over the socket and any new connections that still
+  // arrive here.
+  void begin_shutdown(Instant now, bool handoff = false);
   size_t connections() const;
   const H3Stats& stats() const noexcept { return stats_; }
 
@@ -77,7 +76,9 @@ class H3Listener {
   struct Stream;
   class H3Exchange;
 
-  // Routes one received datagram: here, or to its owner's inbox.
+  // Where a datagram must go instead of here, if anywhere.
+  std::optional<Owner> forward_to(cq::Bytes dgram) const;
+  // Routes one received datagram: here, or to another worker's inbox.
   void on_received(cq::MutBytes dgram, const sockaddr_storage& from, net::socklen_type from_len, Instant now);
   void notify_forwarded();
   void serve_dirty(Instant now);
@@ -100,10 +101,12 @@ class H3Listener {
   Services& services_;
   cq::wire::TransportParams params_;
   H3Ingress ingress_;
+  Inbox* inbox_;
   std::unordered_map<std::string, std::shared_ptr<Session>> sessions_;
   std::vector<std::weak_ptr<Session>> woken_;
   std::vector<std::shared_ptr<Session>> dirty_;  // received datagrams in the current batch
-  // Datagrams for other workers, by worker, until the end of the batch.
+  // Datagrams for other workers until the end of the batch, by slot
+  // (generation * workers + worker).
   std::vector<DatagramBatch> outgoing_;
   DatagramBatch inbound_;
   H3Stats stats_;
@@ -113,6 +116,7 @@ class H3Listener {
   std::vector<size_t> tx_len_;
   bool gso_ = true;  // Linux UDP GSO, until the kernel refuses it
   bool stopping_ = false;
+  bool handoff_ = false;
 };
 
 }  // namespace ca

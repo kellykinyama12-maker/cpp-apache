@@ -17,5 +17,6 @@ int main(int argc, char** argv) {
     return 2;
   }
   ca::net::Init net;
+  if (config->reload_pid) return ca::send_reload(*config->reload_pid);
   return ca::run_server(*config);
 }

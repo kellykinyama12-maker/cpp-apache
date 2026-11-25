@@ -51,27 +51,29 @@ bool readable(net::socket_t fd) {
 
 }  // namespace
 
-TEST_CASE("Server CIDs route every packet type that carries them to their worker", "[dispatch]") {
-  for (unsigned workers : {2u, 3u, 4u, 7u, 16u, 64u}) {
-    for (unsigned w = 0; w < workers; ++w) {
-      Cid cid{};
-      REQUIRE(make_server_cid(cid, w, workers));
-      CHECK(datagram_owner(short_packet(cid), workers) == w);
-      CHECK(datagram_owner(long_packet(0xe0, cq::kVersion1, cid), workers) == w);  // v1 Handshake
-      CHECK(datagram_owner(long_packet(0xf0, cq::kVersion2, cid), workers) == w);  // v2 Handshake
+TEST_CASE("Server CIDs route every packet type that carries them to their worker and generation", "[dispatch]") {
+  for (unsigned workers : {1u, 2u, 3u, 4u, 7u, 16u, 64u}) {
+    for (unsigned gen : {0u, 1u}) {
+      for (unsigned w = 0; w < workers; ++w) {
+        const Owner o{gen, w};
+        Cid cid{};
+        REQUIRE(make_server_cid(cid, o, workers));
+        CHECK(datagram_owner(short_packet(cid), workers) == o);
+        CHECK(datagram_owner(long_packet(0xe0, cq::kVersion1, cid), workers) == o);  // v1 Handshake
+        CHECK(datagram_owner(long_packet(0xf0, cq::kVersion2, cid), workers) == o);  // v2 Handshake
+      }
     }
   }
 }
 
 TEST_CASE("Packets that may start a connection are not routed by CID", "[dispatch]") {
   Cid cid{};
-  REQUIRE(make_server_cid(cid, 1, 4));
+  REQUIRE(make_server_cid(cid, Owner{0, 1}, 4));
   CHECK_FALSE(datagram_owner(long_packet(0xc0, cq::kVersion1, cid), 4));  // v1 Initial
   CHECK_FALSE(datagram_owner(long_packet(0xd0, cq::kVersion1, cid), 4));  // v1 0-RTT
   CHECK_FALSE(datagram_owner(long_packet(0xd0, cq::kVersion2, cid), 4));  // v2 Initial
   CHECK_FALSE(datagram_owner(long_packet(0xe0, cq::kVersion2, cid), 4));  // v2 0-RTT
   CHECK_FALSE(datagram_owner(long_packet(0xe0, 0x1a2a3a4a, cid), 4));  // unknown version: VN locally
-  CHECK_FALSE(datagram_owner(short_packet(cid), 1));                   // one worker
   const std::vector<uint8_t> runt{0x40, 1, 2};
   CHECK_FALSE(datagram_owner(runt, 4));
   CHECK_FALSE(datagram_owner({}, 4));
@@ -162,4 +164,18 @@ TEST_CASE("An inbox carries datagrams between threads without losing any", "[dis
   }
   producer.join();
   CHECK(inbox.dropped() == 0);
+}
+
+TEST_CASE("The router knows which workers run and which generation takes new connections", "[dispatch]") {
+  Router r(3);
+  REQUIRE(r.open());
+  CHECK(r.find(Owner{0, 2}) == nullptr);
+  r.set_active(Owner{0, 2}, true);
+  CHECK(r.find(Owner{0, 2}) == &r.inbox(Owner{0, 2}));
+  CHECK(r.find(Owner{1, 2}) == nullptr);
+  CHECK(&r.inbox(Owner{0, 2}) != &r.inbox(Owner{1, 2}));
+  r.set_current(3);  // generation 3 has parity 1
+  CHECK(r.current() == 1);
+  r.set_active(Owner{0, 2}, false);
+  CHECK(r.find(Owner{0, 2}) == nullptr);
 }

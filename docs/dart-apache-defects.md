@@ -246,7 +246,22 @@ supervisor.
 The evidence is a probe of the socket behaviour each defect depends on, 4
 sockets bound as dart-apache binds them and 200 client sockets sending one
 datagram each: `tools/repro/reuseport_probe.py` (Linux, `python3`) and
-`tools/repro/dart_reuse_probe.dart` (`dart run ... 4`).
+`tools/repro/dart_reuse_probe.dart` (`dart run ... 4`). A13 and A14 were
+also reproduced end to end: dart-apache cross-compiled for Linux (`dart
+compile exe bin/dart_apache.dart --target-os=linux`, Dart 3.13.4) and run in
+WSL with `--http3 --dev --workers=4`, driven by
+`tools/repro/repro_h3_workers.py` (aioquic). The same script against
+cpp-apache is the comparison:
+
+| Check | dart-apache | cpp-apache |
+|---|---|---|
+| 8 connections, each changing its source port 3 times | 0/8 survive | 8/8 |
+| 8 downloads of 1.5 MB, no reload (control) | 8/8 | 8/8 |
+| 8 downloads of 1.5 MB, SIGHUP 0.3 s in | 3/8, then 1/8 | 8/8 |
+| 8 downloads of 8 MB, SIGHUP 0.3 s in | 0/8 | 8/8 (`--grace-seconds=60`) |
+
+At 8 MB the downloads also outlast dart-apache's fixed 5 s drain, so only
+the 1.5 MB rows isolate A14.
 
 ### A13. NAT rebinding breaks connections (Linux)
 
@@ -275,9 +290,14 @@ are dropped as in A13, so about half of the HTTP/3 connections the reload
 should drain gracefully are lost instead (closing the old sockets at the
 end of the drain moves flows again).
 
-**cpp-apache:** no reload yet. Sprint G's plan is worker generations whose
-connection IDs keep reaching the old workers until they drain (doc 23
-section 5).
+**cpp-apache:** the listening sockets live as long as the process, so a
+reload never changes which socket a flow arrives on. The new generation of
+workers takes over reading them, and the old one keeps receiving its own
+connections' datagrams through the workers' inboxes: bit 7 of the server
+connection ID names the generation. The old generation sends GOAWAY and
+drains within `--grace-seconds`. The interop gate reloads with 8 requests in
+flight on 4 workers (all complete, each connection gets GOAWAY), on Windows
+and Linux.
 
 ### A15. `SO_REUSEADDR` on Windows
 

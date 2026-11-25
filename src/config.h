@@ -72,6 +72,8 @@ struct Config {
   // Event-loop threads. parse_args() defaults to one per logical CPU, as
   // dart-apache does.
   unsigned workers = 1;
+  // --reload=PID: ask that server to reload, then exit.
+  std::optional<unsigned long> reload_pid;
 
   bool tls_needed() const { return h3 || h1_tls; }
   // Alt-Svc header value, if HTTP/3 is advertised.

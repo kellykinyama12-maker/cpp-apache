@@ -15,7 +15,8 @@ proxying, over HTTP/3 with an HTTPS/1.1 fallback. See [docs/PLAN.md](docs/PLAN.m
 | D | CGI/1.1 and FastCGI (php-cgi, php-fpm, any CGI program) | **Done**: php-cgi over CGI and FastCGI, Python CGI, uploads, cancellation, pooled FastCGI |
 | E | Linux build, profiling-driven optimization, PMTU discovery, NGINX benchmarks | **Done**: Linux build (ASan clean), single-core results in [docs/BENCHMARKS.md](docs/BENCHMARKS.md) (h3 100 KiB 1.82x, 1 MiB 1.46x; 1 KiB 0.86x) |
 | F | Multicore: `--workers`, connection-ID routing, Linux `SO_REUSEPORT` forwarding, Windows dispatcher | **Done**: NAT-rebinding interop with 4 workers on Windows and Linux, TSan and ASan clean; with 4 workers each, h3 100 KiB 1.70x, h3 proxy 1.39x, h1 1 KiB 0.76x |
-| G | Reload with worker generations, caches, IOCP/epoll | Next |
+| G | Reload with worker generations: SIGHUP or `--reload=PID`, certificate and access log reopened | **Done**: 8 in-flight requests on 4 workers survive a reload on Windows and Linux (dart-apache keeps 1-3 of 8, A14); TSan and ASan clean |
+| H | Caches (open-file, hot responses), IOCP/epoll | Next |
 
 ## Transports
 
@@ -206,9 +207,33 @@ share only the configuration, the TLS identity and the logs.
   workers send on the same socket. Workers all poll the one TCP listener.
 - With several workers, each logs at shutdown how many HTTP/3 connections it
   accepted and how many datagrams it forwarded.
-- Not yet: reload with worker generations, and migration with path
-  validation (cpp-quiche follows a peer's new address without validating
-  it, as before).
+- Not yet: migration with path validation (cpp-quiche follows a peer's new
+  address without validating it, as before).
+
+## Reload
+
+SIGHUP (POSIX), or `cpp-apache --reload=PID` on any platform (on Windows it
+sets the event `Local\cpp-apache-reload-PID`, as `nginx -s reload` does),
+starts a new generation of workers and drains the old one:
+
+- **Reopened:** the certificate and key are read again, so a renewed
+  certificate takes effect, and the access log is reopened, so a rotated log
+  file (renamed away first) is let go. Upstream names are resolved again.
+  The command-line options themselves stay the same.
+- **Kept:** the listening sockets. On Linux a new set of `SO_REUSEPORT`
+  sockets would rehash established flows (dart-apache A14), so the new
+  generation reads the same sockets. The old generation stops reading them,
+  sends GOAWAY, finishes its requests within `--grace-seconds` (default 5),
+  and receives its connections' datagrams by connection ID: bit 7 of the
+  first byte names the generation.
+- **Failures:** if the new generation cannot start (for example, the new key
+  does not match the certificate), the error is logged and the current one
+  keeps serving. A reload while the previous generation still drains is
+  ignored, with a warning.
+- **Handshakes in progress** at a reload are closed by the old generation,
+  and the client connects again to the new one.
+- **Windows:** a running server keeps its access log open, so the log can be
+  rotated by copying and truncating, not by renaming.
 
 ## Build (Windows, WinLibs MinGW GCC; cpp-quiche checked out beside this folder)
 
@@ -225,6 +250,9 @@ which runs `tools/interop.py` against `--http3` and plain instances:
 - with 4 workers: 32 concurrent connections, and one connection that
   changes its client port 12 times while it downloads (each worker must
   have accepted connections; on Linux some datagrams must be forwarded);
+- a reload with 8 proxied requests in flight on 4 workers: all finish, each
+  connection gets GOAWAY, and the new generation serves a renewed
+  certificate and writes a reopened access log;
 - the reverse proxy against a Python upstream over HTTP/3, HTTPS/1.1 and
   HTTP/1.1: header policy, uploads, a 5 MB download, slow streams, reuse,
   gzip pass-through, 400/404/502, and cancellation;
@@ -271,7 +299,8 @@ build\mingw-release\cpp-apache.exe --http3 --root=C:\sites\example --address=0.0
 
 The key is checked against the certificate at startup. Ctrl+C, Ctrl+Break
 or SIGTERM drain connections gracefully: GOAWAY, then up to
-`--grace-seconds` (default 5) for open requests. `--max-requests=N` sends
+`--grace-seconds` (default 5) for open requests. SIGHUP or `--reload=PID`
+reloads (see Reload). `--max-requests=N` sends
 GOAWAY after N requests on a connection. The access log uses the Combined
 Log Format (stdout by default; `--no-access-log` turns it off). Run
 `cpp-apache --help` for all options.
@@ -297,7 +326,7 @@ src/h1_parser.*    HTTP/1.1 request and response heads, chunked bodies
 src/h1_listener.*  HTTP/1.1 and HTTPS/1.1 over TCP (AWS-LC libssl)
 src/h3_listener.*  HTTP/3 on cpp-quiche
 src/tls_context.*  the TLS identity shared by both transports
-src/server.*       setup, workers (one event loop each), signals, the Windows UDP dispatcher
+src/server.*       setup, worker generations (one event loop per worker), signals and reload, the Windows UDP dispatcher
 src/dispatch.*     connection-ID routing, cross-worker datagram queues
 src/net.*, src/fsutil.*, src/pem.*, src/log.*, src/mime.*
 tests/             Catch2 unit tests
