@@ -101,7 +101,7 @@ only, so PHP source is never served by accident.
 | B | HTTPS/1.1 over TCP (AWS-LC libssl), HTTP/1.1 parser, keep-alive, limits, `Alt-Svc` | curl or Python over HTTPS/1.1; Edge *without* forced QUIC discovers and switches to h3 |
 | C | Reverse proxy, upstream pool, streaming, header policy | Proxy tests against a local upstream over both transports, including large and slow bodies and cancellation |
 | D | CGI/1.1 and FastCGI handlers, script mappings, PATH_INFO, front controller | php-cgi and php-fpm (and a non-PHP CGI script) over both transports: environment, uploads, headers, redirects, errors, cancellation; dart-apache CGI golden responses |
-| E | Multicore, IOCP/epoll, reload, caches, Linux build, NGINX benchmarks (doc 23 section 3) | Per-workload NGINX report |
+| E | Multicore, IOCP/epoll, reload, caches, Linux build, NGINX benchmarks (doc 23 section 3) | Per-workload NGINX report: [BENCHMARKS.md](BENCHMARKS.md) (single core so far) |
 
 Correctness first: every sprint ends with interop and conformance runs before
 any optimization.

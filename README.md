@@ -13,7 +13,7 @@ proxying, over HTTP/3 with an HTTPS/1.1 fallback. See [docs/PLAN.md](docs/PLAN.m
 | B | HTTPS/1.1 and plain HTTP/1.1 over TCP, with `Alt-Svc` advertising HTTP/3 | **Done**: pipelining, keep-alive, framing and smuggling checks, Edge discovers h3 |
 | C | Reverse proxy to HTTP/1.1 upstreams over both transports | **Done**: streaming both ways, pooled keep-alive upstreams, failover, timeouts, cancellation |
 | D | CGI/1.1 and FastCGI (php-cgi, php-fpm, any CGI program) | **Done**: php-cgi over CGI and FastCGI, Python CGI, uploads, cancellation, pooled FastCGI |
-| E | Multicore, Linux build, NGINX benchmarks | Next |
+| E | Multicore, Linux build, NGINX benchmarks | **In progress**: Linux build (ASan clean), PMTU discovery, single-core benchmarks in [docs/BENCHMARKS.md](docs/BENCHMARKS.md) (h3 100 KiB 1.82x, 1 MiB 1.46x; 1 KiB 0.86x); multicore next |
 
 ## Transports
 
