@@ -16,7 +16,8 @@ proxying, over HTTP/3 with an HTTPS/1.1 fallback. See [docs/PLAN.md](docs/PLAN.m
 | E | Linux build, profiling-driven optimization, PMTU discovery, NGINX benchmarks | **Done**: Linux build (ASan clean), single-core results in [docs/BENCHMARKS.md](docs/BENCHMARKS.md) (h3 100 KiB 1.82x, 1 MiB 1.46x; 1 KiB 0.86x) |
 | F | Multicore: `--workers`, connection-ID routing, Linux `SO_REUSEPORT` forwarding, Windows dispatcher | **Done**: NAT-rebinding interop with 4 workers on Windows and Linux, TSan and ASan clean; with 4 workers each, h3 100 KiB 1.70x, h3 proxy 1.39x, h1 1 KiB 0.76x |
 | G | Reload with worker generations: SIGHUP or `--reload=PID`, certificate and access log reopened | **Done**: 8 in-flight requests on 4 workers survive a reload on Windows and Linux (dart-apache keeps 1-3 of 8, A14); TSan and ASan clean |
-| H | Caches (open-file, hot responses), IOCP/epoll | Next |
+| H | Hot static files in memory (`--static-cache`, dart-apache compatible) | **Done**: same responses from memory as from disk (unit and interop), changes noticed after 1 s; against nginx with `open_file_cache`, ratios unchanged (h3 100 KiB 1.88x, 1 KiB 0.86x) |
+| I | Per-request cost in the transports (QPACK, stream bookkeeping, allocation); epoll/IOCP if profiles call for them | Next |
 
 ## Transports
 
@@ -62,7 +63,22 @@ proxying, over HTTP/3 with an HTTPS/1.1 fallback. See [docs/PLAN.md](docs/PLAN.m
 - Single byte ranges (206/416); several ranges get the whole file.
 - HEAD, 405 with `Allow`, and the SPA fallback (`--spa`).
 - Files are streamed in 64 KiB chunks as HTTP/3 stream credit allows. They
-  are never buffered whole.
+  are never buffered whole, unless the static cache holds them.
+- **Static cache** (`--static-cache`, as in dart-apache): each worker keeps
+  hot files of up to `--static-cache-max-bytes` (default 1 MiB) in memory,
+  within a 64 MiB budget per worker (least recently used first out).
+  - A hit costs no file-system access at all: no path resolution, no stat,
+    no open or read. Responses are byte-for-byte the same as without it,
+    with the same validators, conditional requests and ranges.
+  - An entry is trusted for 1 s after it was loaded or checked (dart-apache's
+    validity; nginx's `open_file_cache_valid` is 60 s by default). The next
+    request after that resolves the path again with every check below, and
+    keeps the bytes only if the same file has the same size and mtime. So a
+    changed or deleted file can be served as it was for up to a second.
+  - It holds no open files, so on Windows cached files can still be
+    replaced or deleted.
+  - Not implemented: dart-apache's precomputed gzip (cpp-apache does not
+    compress), and its `--cache` response micro-cache (rejected).
 - Refused: `..` (403); hidden files and directories except `.well-known`
   (403); symlinks and junctions that leave the root (403); unmapped
   `.php`/`.phtml`/`.phar` sources (403); and on Windows, names that alias
@@ -250,6 +266,8 @@ which runs `tools/interop.py` against `--http3` and plain instances:
 - with 4 workers: 32 concurrent connections, and one connection that
   changes its client port 12 times while it downloads (each worker must
   have accepted connections; on Linux some datagrams must be forwarded);
+- a `--static-cache` instance: the static semantics again from memory, and
+  a file that changes or disappears is noticed after the 1 s validity;
 - a reload with 8 proxied requests in flight on 4 workers: all finish, each
   connection gets GOAWAY, and the new generation serves a renewed
   certificate and writes a reopened access log;
@@ -313,6 +331,7 @@ src/http.*         headers, request targets, HTTP dates
 src/exchange.h     the transport/handler seam
 src/resolver.*     URL path -> document root (scripts, PATH_INFO, index, containment)
 src/static_handler.*  static file responses and streaming
+src/static_cache.*    hot static files in memory (--static-cache)
 src/router.*       handler selection
 src/proxy_handler.*  reverse proxy: header policy and the streaming handler
 src/upstream.*     upstream addresses, round-robin, keep-alive pool

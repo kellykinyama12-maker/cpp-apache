@@ -24,6 +24,7 @@
 #include "log.h"
 #include "net.h"
 #include "reactor.h"
+#include "static_cache.h"
 #include "tls_context.h"
 #include "upstream.h"
 
@@ -66,7 +67,12 @@ struct Shared {
 class Worker {
  public:
   Worker(unsigned gen, unsigned id, const Shared& shared, const std::atomic<bool>& drain)
-      : gen_(gen), id_(id), shared_(shared), drain_(drain), upstreams_(shared.config) {}
+      : gen_(gen), id_(id), shared_(shared), drain_(drain), upstreams_(shared.config) {
+    if (shared.config.static_cache) {
+      static_cache_ = std::make_unique<StaticCache>(shared.config.static_cache_max_bytes);
+      services_.static_cache = static_cache_.get();
+    }
+  }
 
   std::expected<void, std::string> init(std::optional<H3Ingress> h3, std::shared_ptr<net::Socket> tcp) {
     if (auto r = upstreams_.resolve(); !r) return r;
@@ -101,6 +107,10 @@ class Worker {
           const H3Stats& s = h3_->stats();
           log_info("{}HTTP/3: {} connections, {} datagrams forwarded to their owner", tag(), s.accepted,
                    s.forwarded);
+        }
+        if (static_cache_) {
+          log_info("{}static cache: {} hits, {} misses, {} files ({} bytes)", tag(), static_cache_->hits(),
+                   static_cache_->misses(), static_cache_->entries(), static_cache_->bytes());
         }
         return 0;
       }
@@ -159,6 +169,7 @@ class Worker {
   const std::atomic<bool>& drain_;
   Reactor reactor_;
   UpstreamPool upstreams_;
+  std::unique_ptr<StaticCache> static_cache_;
   Services services_{&reactor_, &upstreams_};
   std::unique_ptr<H3Listener> h3_;
   std::unique_ptr<H1Listener> h1_;

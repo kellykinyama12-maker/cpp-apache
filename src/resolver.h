@@ -32,6 +32,9 @@ struct Resolution {
   // File: the file, already open, when the resolver opened it to check it
   // (Linux); otherwise the handler opens `file`.
   std::shared_ptr<File> handle;
+  // File: the whole file in memory (the static cache); used instead of
+  // `handle` or `file` when set.
+  std::shared_ptr<const std::string> content;
 };
 
 // `url_path` is decoded; `raw_path` and `query` rebuild the redirect target.

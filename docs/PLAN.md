@@ -14,7 +14,7 @@ HTTPS/1.1 fallback on the same port.
 |---|---|
 | HTTP/3 over cpp-quiche (UDP) | WebTransport |
 | HTTPS/1.1 over TCP with AWS-LC libssl, `Alt-Svc: h3` | HTTP/2 (deferred, as in dart-apache) |
-| Static files: DirectoryIndex, MIME, ETag/Last-Modified, conditional requests, single byte ranges, HEAD, 301/304/403/404/405/412/416, traversal protection, SPA fallback | Directory listings, compression, caches |
+| Static files: DirectoryIndex, MIME, ETag/Last-Modified, conditional requests, single byte ranges, HEAD, 301/304/403/404/405/412/416, traversal protection, SPA fallback, hot-file cache (`--static-cache`) | Directory listings, compression, the response micro-cache (`--cache`) |
 | CGI/1.1 (RFC 3875) for any executable or interpreter: extension mappings (`.php` -> `php-cgi`, `.py` -> `python`, ...) and CGI directories; PATH_INFO, front controller | |
 | FastCGI responder (php-fpm or any FastCGI app) with persistent, bounded connection pools | FastCGI over Unix sockets on Windows |
 | Reverse proxy: longest prefix, round-robin upstreams, streaming bodies, pooled HTTP/1.1 upstream connections, hop-by-hop and `X-Forwarded-*` policy | HTTPS upstreams, health checks |
@@ -81,7 +81,8 @@ Alt-Svc), `--https`, `--advertise-h3=`, `--idle-timeout=`, `--max-body=`,
 `--proxy=/prefix=http://host:port[,http://host2:port]` (repeatable),
 `--spa`, `--spa-fallback=`, `--no-access-log`, `--directory-index=a,b`,
 `--php-cgi=PATH` (`.php` through CGI), `--php-fpm=host:port` (`.php`
-through FastCGI), `--front-controller=/index.php` and `--workers=N`
+through FastCGI), `--front-controller=/index.php`, `--static-cache` and
+`--static-cache-max-bytes=N` (hot files in memory), and `--workers=N`
 (default: one per logical CPU, as in dart-apache; `0` or `auto` also mean
 that).
 
@@ -94,7 +95,7 @@ per request), `--cgi=.ext=PROGRAM` (repeatable; an empty program runs
 the script itself), `--cgi-dir=/cgi-bin` (every file under it is a CGI
 program), `--fastcgi=.ext=host:port` (repeatable) and `--cgi-timeout=`.
 Options it does not support (for example `--wt-path`, `--laravel`,
-`--dart-cgi`) are rejected rather than ignored.
+`--dart-cgi`, `--cache`) are rejected rather than ignored.
 
 When a `.php` handler is configured, the default DirectoryIndex becomes
 `index.php,index.html`, as in dart-apache. Without one it is `index.html`
@@ -111,7 +112,8 @@ only, so PHP source is never served by accident.
 | E | Linux build, profiling-driven optimization, PMTU discovery, NGINX benchmarks (doc 23 section 3) | Per-workload NGINX report: [BENCHMARKS.md](BENCHMARKS.md) (single core) |
 | F | Multicore: `--workers`, connection-ID routing, Linux `SO_REUSEPORT` with cross-worker forwarding, Windows UDP dispatcher | NAT-rebinding and multi-connection interop with 4 workers on Windows and Linux, TSan and ASan clean; multicore NGINX comparison |
 | G | Reload with worker generations (SIGHUP, `--reload=PID`), certificate and access log reopened, sockets kept | Reload under load keeps HTTP/3 connections (old CIDs reach old workers) on Windows and Linux |
-| H | Caches (open-file, hot responses), IOCP/epoll | Cache parity in the NGINX comparison |
+| H | Hot static files in memory (`--static-cache`, dart-apache compatible) | Same responses from memory and from disk (unit and interop), changes noticed after the 1 s validity; NGINX comparison with its `open_file_cache` |
+| I | Per-request cost in the transports (QPACK, stream bookkeeping, allocation); epoll on Linux and IOCP on Windows if profiles at high connection counts call for them; the response micro-cache (`--cache`) | Profile evidence first (doc 23 section 8); a repeatable gain on the 1 KiB workloads |
 
 Correctness first: every sprint ends with interop and conformance runs before
 any optimization.

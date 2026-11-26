@@ -1,7 +1,7 @@
 # cpp-apache versus nginx
 
-Sprint E (single core) and sprint F (4 workers) measurements (doc 23
-section 3). The numbers only describe this setup. Read the limits section
+Sprint E (single core), sprint F (4 workers) and sprint H (hot-file caches)
+measurements (doc 23 section 3). The numbers only describe this setup. Read the limits section
 before quoting a ratio.
 
 ## Method
@@ -176,6 +176,48 @@ time. Its master accepts connections before it forks the workers, so the
 process list was read too early. Requests per second were unaffected, and
 the medians above exclude the missing values. The harness now waits for the
 workers and reads the process list after the warm-up.
+
+## Hot-file caches: cpp-apache `--static-cache` against nginx `open_file_cache`
+
+Sprint H, 2026-11-25:
+
+- **Command:** `bench.py --cache`, 5 paired trials of 60 s each.
+- **cpp-apache:** `--static-cache`, which keeps file contents in memory and
+  re-checks them after 1 s.
+- **nginx:** `open_file_cache max=10000 inactive=60s; open_file_cache_valid
+  1s; open_file_cache_errors on`. This keeps descriptors and metadata, not
+  contents, so nginx still reads (`sendfile` on TCP) per request; the page
+  cache serves those reads.
+- **Raw data:** `~/ca-bench/results/bench-20261125-153252.json` (1 worker).
+  The 4-worker run's JSON was lost when WSL restarted during its last
+  workload, so its medians come from the per-trial lines in
+  `~/ca-bench/run-cache-w4.log`.
+
+| Workload | Workers | cpp-apache req/s | nginx req/s | Ratio | Paired ratios per trial |
+|---|---|---|---|---|---|
+| HTTP/3 static 1 KiB | 1 | 134,499 | 156,932 | 0.86x | |
+| HTTP/3 static 100 KiB | 1 | 7,485 | 3,975 | **1.88x** | |
+| HTTP/1.1 static 1 KiB | 1 | 59,831 | 80,066 | 0.75x | |
+| HTTP/3 static 1 KiB | 4 | 348,993 | 420,124 | 0.83x | 1.01, 0.77, 0.81, 0.86, 0.72 |
+| HTTP/3 static 100 KiB | 4 | 19,444 | 12,400 | **1.57x** | 1.42, 1.66, 1.62, 1.52, 1.57 |
+| HTTP/1.1 static 1 KiB | 4 | (2 trials only) 186,779 | 226,279 | (0.83x) | |
+
+- **Ratios against nginx are unchanged** from the runs without caches
+  (1 KiB: 0.86x and 0.75x on one core; 100 KiB: 1.8-1.9x). nginx's
+  descriptor cache saves it the same open and stat work that the contents
+  cache saves cpp-apache.
+- **Failures:** cpp-apache failed no requests. nginx failed 600 of about
+  126 million at 4 workers on HTTP/3 1 KiB, below the 0.01% that
+  invalidates a run.
+- **The cache does help cpp-apache.** A direct A/B in the same session
+  (1 worker, 15 s runs, cache off and on alternating, 3 rounds) gave paired
+  gains of 1.24x, 1.58x and 2.61x for HTTP/3 1 KiB, and 1.20x, 0.94x and
+  1.27x for HTTP/1.1 1 KiB. The spread is the host: right after the WSL
+  restart, the same cache-off run measured anywhere from 73k to 131k req/s.
+  So: a real per-request saving, of a size this host cannot pin down.
+- **Remaining 1 KiB gap:** with path resolution gone from the hot path,
+  what is left is per-request work in the transports (QPACK, stream
+  bookkeeping, allocation), which is where to look next.
 
 ## Next
 

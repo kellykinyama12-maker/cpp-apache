@@ -37,6 +37,7 @@ add_library(ca STATIC
   src/pem.cpp
   src/resolver.cpp
   src/static_handler.cpp
+  src/static_cache.cpp
   src/router.cpp
   src/reactor.cpp
   src/upstream.cpp

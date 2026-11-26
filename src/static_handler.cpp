@@ -154,6 +154,7 @@ StaticResponse plan_static(const Config& config, const Request& r, const Resolut
   StaticResponse s;
   s.file = target.file;
   s.handle = target.handle;
+  s.content = target.content;
   s.send_body = r.method != "HEAD";
   auto validators = [&](StaticResponse& out) {
     out.headers.add("etag", etag);
@@ -232,7 +233,12 @@ bool StaticHandler::resume() {
       plan_ = plan_static(config_, ex_.request(), resolution_);
       const bool from_file = plan_.send_body && plan_.body.empty() && plan_.length > 0;
       const bool body = plan_.send_body && (from_file || !plan_.body.empty());
-      if (from_file) {
+      if (from_file && plan_.content && plan_.offset + plan_.length <= plan_.content->size()) {
+        // In memory: sent straight from the shared bytes.
+        content_ = plan_.content;
+        offset_ = plan_.offset;
+        remaining_ = plan_.length;
+      } else if (from_file) {
         if (plan_.handle && plan_.handle->is_open()) file_ = std::move(*plan_.handle);
         if (!file_.is_open() && !file_.open(plan_.file)) {
           log_error("cannot read {}", plan_.file.string());
@@ -263,6 +269,24 @@ bool StaticHandler::resume() {
       [[fallthrough]];
     }
     case State::Body:
+      while (content_) {
+        auto n = ex_.send_body(Bytes(reinterpret_cast<const uint8_t*>(content_->data()) + offset_,
+                                     static_cast<size_t>(remaining_)),
+                               true);
+        if (!n) {
+          ex_.abort();
+          state_ = State::Done;
+          return true;
+        }
+        offset_ += *n;
+        remaining_ -= *n;
+        if (remaining_ == 0) {
+          content_.reset();
+          state_ = State::Done;
+          return true;
+        }
+        if (*n == 0) return false;  // wait for credit
+      }
       for (;;) {
         if (buf_off_ == buf_.size() && !fill()) {
           ex_.abort();

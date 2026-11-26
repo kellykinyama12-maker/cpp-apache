@@ -1,10 +1,12 @@
 #include "router.h"
 
+#include <chrono>
 #include <format>
 
 #include "proxy_handler.h"
 #include "resolver.h"
 #include "script_handler.h"
+#include "static_cache.h"
 #include "static_handler.h"
 
 namespace ca {
@@ -59,6 +61,11 @@ std::unique_ptr<Handler> route(const Config& config, Services& services, Exchang
   if (services.reactor && services.upstreams) {
     if (const ProxyRoute* p = match_proxy_route(config, r.path)) return make_proxy_handler(config, services, ex, *p);
   }
+  StaticCache* cache = (r.method == "GET" || r.method == "HEAD") ? services.static_cache : nullptr;
+  const cq::Instant now = std::chrono::steady_clock::now();
+  if (cache) {
+    if (auto hit = cache->lookup(r.path, now)) return std::make_unique<StaticHandler>(config, ex, std::move(*hit));
+  }
   Resolution res = resolve(config, r.path, r.raw_path, r.query);
   if (res.kind == Resolution::Kind::NotFound && config.front_controller) {
     // Requests for missing files run the front controller with the
@@ -74,6 +81,7 @@ std::unique_ptr<Handler> route(const Config& config, Services& services, Exchang
       return make_fastcgi_handler(config, services, ex, std::move(res));
     return make_cgi_handler(config, services, ex, std::move(res));
   }
+  if (cache) cache->store(r.path, res, now);
   return std::make_unique<StaticHandler>(config, ex, std::move(res));
 }
 

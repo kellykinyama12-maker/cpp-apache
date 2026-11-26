@@ -75,6 +75,13 @@ TEST_CASE("Config rejects unknown and unsupported options", "[config]") {
   CHECK_FALSE(parse({"--reload=abc"}));
   CHECK_FALSE(parse({"--reload=0"}));
   CHECK_FALSE(parse({})->reload_pid);
+  CHECK_FALSE(parse({})->static_cache);
+  auto sc = parse({"--static-cache", "--static-cache-max-bytes=5000"});
+  REQUIRE(sc);
+  CHECK(sc->static_cache);
+  CHECK(sc->static_cache_max_bytes == 5000);
+  CHECK(parse({})->static_cache_max_bytes == 1024 * 1024);  // dart-apache's default
+  CHECK_FALSE(parse({"--cache"}));  // the response micro-cache is not implemented
   CHECK_FALSE(parse({"--root=" + (fs::temp_directory_path() / "cpp-apache-no-such-dir").string()}));
 }
 

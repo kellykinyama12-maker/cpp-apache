@@ -46,6 +46,7 @@ PHP_FPM = shutil.which("php-fpm8.3") or shutil.which("php-fpm")
 # N workers (--workers): servers 0..N-1, backends the next four, client 8-15
 # with 8 threads. CA_* variables override either.
 WORKERS = 1
+CACHE = False  # --cache: cpp-apache --static-cache, nginx open_file_cache
 SERVER_CPU = CLIENT_CPUS = BACKEND_CPUS = ""
 CLIENT_THREADS = 4
 
@@ -240,6 +241,10 @@ class Nginx:
       fastcgi_param SCRIPT_FILENAME $document_root$fastcgi_script_name;
     }}"""
         reuse = " reuseport" if WORKERS > 1 else ""
+        # The closest nginx has: descriptors and metadata (not contents),
+        # re-checked after the same 1 s as cpp-apache's static cache.
+        cache = ("open_file_cache max=10000 inactive=60s; open_file_cache_valid 1s; "
+                 "open_file_cache_errors on;") if CACHE else ""
         with open(conf, "w") as f:
             f.write(f"""worker_processes {WORKERS};
 pid {work}/nginx.pid;
@@ -251,6 +256,7 @@ http {{
   tcp_nopush on;
   keepalive_requests 1000000;
   types {{ application/octet-stream bin; }}
+  {cache}
   upstream origin {{ server 127.0.0.1:{backends.origin_port}; keepalive 32; }}
   upstream php {{ server 127.0.0.1:{backends.fpm_ports.get('nginx', 1)}; keepalive 4; }}
   server {{
@@ -387,10 +393,14 @@ def main() -> int:
     ap.add_argument("--out", default=os.path.join(BENCH, "results"))
     ap.add_argument("--mtu", type=int, default=1500,
                     help="loopback MTU during the run (an Ethernet path; 0 leaves it alone)")
+    ap.add_argument("--cache", action="store_true",
+                    help="cpp-apache --static-cache against nginx open_file_cache (1 s validity)")
     ap.add_argument("--workers", type=int, default=1,
                     help="workers per server (cpp-apache --workers, nginx worker_processes)")
     args = ap.parse_args()
     place(args.workers)
+    global CACHE
+    CACHE = args.cache
     workloads = [w for w in args.workloads.split(",") if w]
     for w in workloads:
         if w not in WORKLOADS:
@@ -420,7 +430,7 @@ def main() -> int:
                 "kernel": os.uname().release, "cpus": os.cpu_count(),
                 "placement": {"server": SERVER_CPU, "client": CLIENT_CPUS, "backends": BACKEND_CPUS,
                               "client_threads": CLIENT_THREADS},
-                "workers": WORKERS,
+                "workers": WORKERS, "cache": CACHE,
                 "trials": args.trials, "duration_s": args.duration, "warmup_s": args.warmup}
         for w in workloads:
             # Fresh servers per workload, so one workload cannot affect the next.

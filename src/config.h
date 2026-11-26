@@ -67,6 +67,8 @@ struct Config {
   std::optional<std::string> spa_fallback;
   bool access_log = true;
   std::optional<std::filesystem::path> access_log_file;
+  bool static_cache = false;  // hot static files in memory, per worker
+  uint64_t static_cache_max_bytes = 1024 * 1024;
   int grace_seconds = 5;
   uint64_t max_requests = 0;  // per connection; 0: unlimited
   // Event-loop threads. parse_args() defaults to one per logical CPU, as

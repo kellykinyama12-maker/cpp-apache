@@ -10,6 +10,7 @@
 #include "config.h"
 #include "fsutil.h"
 #include "resolver.h"
+#include "static_cache.h"
 #include "static_handler.h"
 
 using namespace ca;
@@ -322,4 +323,121 @@ TEST_CASE("StaticHandler streams a file within the transport's credit", "[static
   CHECK(part.status() == 206);
   REQUIRE(part.body.size() == 100);
   CHECK(part.body[0] == static_cast<uint8_t>('a' + 100 % 26));
+}
+
+namespace {
+
+// Serves `res` through a StaticHandler; returns the exchange.
+std::unique_ptr<FakeExchange> serve(const Root& root, std::string_view path, Resolution res,
+                                    std::vector<std::pair<std::string, std::string>> headers = {}) {
+  auto ex = std::make_unique<FakeExchange>(5000);
+  ex->request().method = "GET";
+  ex->request().path = std::string(path);
+  for (auto& [n, v] : headers) ex->request().headers.add(n, v);
+  StaticHandler h(root.config, *ex, std::move(res));
+  for (int i = 0; !h.resume(); ++i) REQUIRE(i < 1000);
+  return ex;
+}
+
+std::string text(const std::vector<uint8_t>& b) { return std::string(b.begin(), b.end()); }
+
+}  // namespace
+
+TEST_CASE("Static cache hits are served from memory exactly as from disk", "[static][cache]") {
+  Root root;
+  StaticCache cache(1 << 20);
+  const cq::Instant t0{};
+  CHECK_FALSE(cache.lookup("/big.bin", t0));
+  Resolution res = root.resolve("/big.bin");
+  cache.store("/big.bin", res, t0);
+  REQUIRE(res.content);
+  CHECK(res.content->size() == 300000);
+  auto hit = cache.lookup("/big.bin", t0 + std::chrono::milliseconds(500));
+  REQUIRE(hit);
+  CHECK(cache.hits() == 1);
+
+  auto disk = serve(root, "/big.bin", root.resolve("/big.bin"));
+  auto mem = serve(root, "/big.bin", *hit);
+  CHECK(mem->status() == 200);
+  CHECK(mem->ended);
+  CHECK(mem->body == disk->body);
+  for (const char* h : {"etag", "last-modified", "content-type", "content-length", "accept-ranges"}) {
+    CHECK(mem->head.get(h) == disk->head.get(h));
+  }
+  // Ranges and conditionals work from memory too.
+  auto part = serve(root, "/big.bin", *hit, {{"range", "bytes=100-199"}});
+  CHECK(part->status() == 206);
+  REQUIRE(part->body.size() == 100);
+  CHECK(part->body[0] == static_cast<uint8_t>('a' + 100 % 26));
+  auto nm = serve(root, "/big.bin", *hit, {{"if-none-match", std::string(*disk->head.get("etag"))}});
+  CHECK(nm->status() == 304);
+  CHECK(nm->body.empty());
+}
+
+TEST_CASE("Static cache entries are trusted for the ttl, then checked against the file", "[static][cache]") {
+  Root root;
+  StaticCache cache(1 << 20, StaticCache::kDefaultBudget, std::chrono::seconds(1));
+  const cq::Instant t0{};
+  Resolution res = root.resolve("/a.txt");
+  cache.store("/a.txt", res, t0);
+  const auto first = res.content;
+  REQUIRE(first);
+
+  // Unchanged after the ttl: the same bytes are kept, without reading again.
+  CHECK_FALSE(cache.lookup("/a.txt", t0 + std::chrono::seconds(2)));
+  Resolution again = root.resolve("/a.txt");
+  cache.store("/a.txt", again, t0 + std::chrono::seconds(2));
+  CHECK(again.content == first);
+
+  // Changed: within the ttl the old bytes are still served (as dart-apache
+  // and nginx do), after it the new ones.
+  write(root.dir / "a.txt", "changed, and longer");
+  auto stale = cache.lookup("/a.txt", t0 + std::chrono::milliseconds(2500));
+  REQUIRE(stale);
+  CHECK(*stale->content == "0123456789");
+  CHECK_FALSE(cache.lookup("/a.txt", t0 + std::chrono::seconds(4)));
+  Resolution fresh = root.resolve("/a.txt");
+  cache.store("/a.txt", fresh, t0 + std::chrono::seconds(4));
+  REQUIRE(fresh.content);
+  CHECK(*fresh.content == "changed, and longer");
+  CHECK(text(serve(root, "/a.txt", *cache.lookup("/a.txt", t0 + std::chrono::seconds(4)))->body) ==
+        "changed, and longer");
+
+  // Deleted: the next resolution is NotFound and the entry goes.
+  fs::remove(root.dir / "a.txt");
+  Resolution gone = root.resolve("/a.txt");
+  CHECK(gone.kind == Kind::NotFound);
+  cache.store("/a.txt", gone, t0 + std::chrono::seconds(6));
+  CHECK(cache.entries() == 0);
+  CHECK(cache.bytes() == 0);
+}
+
+TEST_CASE("Static cache holds only files that fit, within its budget", "[static][cache]") {
+  Root root;
+  const cq::Instant t0{};
+  StaticCache small(1000);
+  Resolution big = root.resolve("/big.bin");
+  small.store("/big.bin", big, t0);
+  CHECK_FALSE(big.content);
+  CHECK(small.entries() == 0);
+  Resolution dir = root.resolve("/dir/");
+  CHECK(dir.kind == Kind::File);  // the index
+  small.store("/dir/", dir, t0);
+  CHECK(small.entries() == 1);
+
+  // 20 bytes: a.txt (10) and index.html (4) fit; dir/index.html (9) evicts
+  // the least recently used.
+  StaticCache tight(1000, 20);
+  for (const char* p : {"/a.txt", "/"}) {
+    Resolution r = root.resolve(p);
+    tight.store(p, r, t0);
+  }
+  CHECK(tight.entries() == 2);
+  CHECK(tight.lookup("/a.txt", t0));  // now the most recently used
+  Resolution d = root.resolve("/dir/");
+  tight.store("/dir/", d, t0);
+  CHECK(tight.bytes() == 19);
+  CHECK(tight.lookup("/a.txt", t0));
+  CHECK_FALSE(tight.lookup("/", t0));
+  CHECK(tight.lookup("/dir/", t0));
 }

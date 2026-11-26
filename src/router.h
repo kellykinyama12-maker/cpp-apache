@@ -13,12 +13,14 @@ namespace ca {
 
 class Reactor;
 class UpstreamPool;
+class StaticCache;
 
 // Loop-wide state that handlers share. The pointers are null when the
-// server has no proxy routes.
+// server has no proxy routes, or no --static-cache.
 struct Services {
   Reactor* reactor = nullptr;
   UpstreamPool* upstreams = nullptr;
+  StaticCache* static_cache = nullptr;
 };
 
 std::unique_ptr<Handler> route(const Config& config, Services& services, Exchange& ex);

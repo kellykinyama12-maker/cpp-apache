@@ -35,21 +35,22 @@ std::vector<std::string> split(std::string_view s, char sep) {
 }
 
 // dart-apache options cpp-apache does not implement (Dart CGI, WebTransport,
-// caches): an explicit error, not a silent no-op.
+// the response micro-cache): an explicit error, not a silent no-op.
 constexpr std::string_view kUnsupported[] = {
     "dart-cgi", "dart-exe", "laravel", "wt-path", "wt-bridge-path", "wt-ticket-path", "wt-ticket-key",
-    "cache", "cache-max-bytes", "static-cache", "static-cache-max-bytes",
+    "cache", "cache-max-bytes",
 };
 
 constexpr std::string_view kValueOptions[] = {
     "address", "port", "root", "server-name", "tls-cert", "tls-key", "advertise-h3", "idle-timeout",
     "max-body", "proxy", "spa-fallback", "access-log", "grace-seconds", "max-requests", "directory-index",
     "workers", "alt-svc-max-age", "php-cgi", "php-fpm", "front-controller", "cgi", "cgi-dir", "fastcgi",
-    "cgi-timeout", "proxy-timeout", "fastcgi-pool", "reload",
+    "cgi-timeout", "proxy-timeout", "fastcgi-pool", "reload", "static-cache-max-bytes",
 };
 // Options that may be given more than once.
 constexpr std::string_view kRepeatable[] = {"proxy", "cgi", "cgi-dir", "fastcgi"};
-constexpr std::string_view kFlags[] = {"dev", "http3", "https", "h3-only", "spa", "no-access-log", "help"};
+constexpr std::string_view kFlags[] = {"dev", "http3", "https", "h3-only", "spa", "no-access-log", "help",
+                                     "static-cache"};
 
 template <size_t N>
 bool one_of(std::string_view s, const std::string_view (&set)[N]) {
@@ -308,6 +309,8 @@ std::expected<Config, std::string> parse_args(std::span<const std::string_view> 
   if (auto e = number("cgi-timeout", c.cgi_timeout_seconds)) return std::unexpected(*e);
   if (c.cgi_timeout_seconds <= 0) return std::unexpected("--cgi-timeout must be positive");
   if (auto e = number("fastcgi-pool", c.fastcgi_pool)) return std::unexpected(*e);
+  c.static_cache = has("static-cache");
+  if (auto e = number("static-cache-max-bytes", c.static_cache_max_bytes)) return std::unexpected(*e);
   // dart-apache's DirectoryIndex default, when PHP can actually run.
   if (!values.contains("directory-index") && c.script_for("index.php")) c.directory_index = {"index.php", "index.html"};
 
@@ -357,6 +360,8 @@ std::string usage() {
                              access log reopened; on POSIX also SIGHUP), then exit
   --grace-seconds=N          shutdown drain deadline (default 5)
   --access-log=FILE | --no-access-log   default: stdout
+  --static-cache             keep hot static files in memory (re-checked every second)
+  --static-cache-max-bytes=N largest file it holds (default 1048576)
 )";
 }
 

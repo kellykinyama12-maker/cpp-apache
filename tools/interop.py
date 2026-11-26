@@ -449,6 +449,30 @@ async def multicore_h3_checks(port: int):
     print("PASS multicore: 32 concurrent connections, 12 client address changes on one connection")
 
 
+async def static_cache_checks(port: int, root: str):
+    """--static-cache: the same static semantics, and a changed file is
+    served new once the one-second validity has passed."""
+    await aioquic_checks(port)
+    path = os.path.join(root, "fresh.txt")
+    with open(path, "wb") as f:
+        f.write(b"version 1\n")
+    async with connect("127.0.0.1", port, configuration=client_config(), create_protocol=Client) as c:
+        for _ in range(3):
+            h, b = await c.request("/fresh.txt")
+            expect(b == b"version 1\n", f"cached body {b!r}")
+        with open(path, "wb") as f:
+            f.write(b"version 2, longer\n")
+        await asyncio.sleep(1.3)
+        h, b = await c.request("/fresh.txt")
+        expect(b == b"version 2, longer\n", f"changed file after the validity: {b!r}")
+        expect(h[b"content-length"] == b"18", "content-length of the new version")
+        os.remove(path)
+        await asyncio.sleep(1.3)
+        h, b = await c.request("/fresh.txt")
+        expect(h[b":status"] == b"404", f"deleted file after the validity: {h.get(b':status')}")
+    print("PASS static cache: static semantics from memory, changed and deleted files noticed after 1 s")
+
+
 def trigger_reload(server_exe: str, proc: subprocess.Popen):
     if os.name == "nt":
         subprocess.run([server_exe, f"--reload={proc.pid}"], check=True, timeout=10)
@@ -1056,8 +1080,9 @@ def main() -> int:
         reload_log = os.path.join(work, "reload-access.log")
         reload_proc = start(args.server, reload_port, root, os.path.join(work, "reload.log"), "--http3",
                             "--workers=4", f"--tls-cert={rcert}", f"--tls-key={rkey}", f"--access-log={reload_log}",
-                            *proxy_args)
+                            "--static-cache", *proxy_args)
         procs.append(reload_proc)
+        asyncio.run(static_cache_checks(reload_port, root))
         asyncio.run(reload_checks(args.server, reload_proc[0], reload_port, rot, reload_log))
         plain_port = free_ports()
         procs.append(start(args.server, plain_port, root, os.path.join(work, "plain.log"), "--idle-timeout=2",

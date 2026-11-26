@@ -25,6 +25,7 @@ struct StaticResponse {
   Headers headers;
   std::filesystem::path file;  // body comes from [offset, offset+length) of this file
   std::shared_ptr<File> handle;  // `file`, already open (from the resolver), if set
+  std::shared_ptr<const std::string> content;  // `file`'s bytes in memory (static cache), if set
   uint64_t offset = 0;
   uint64_t length = 0;
   std::string body;  // or this small generated body
@@ -51,6 +52,7 @@ class StaticHandler : public Handler {
   State state_ = State::Start;
   StaticResponse plan_;
   File file_;
+  std::shared_ptr<const std::string> content_;  // the body source when the file is in memory
   uint64_t offset_ = 0;
   uint64_t remaining_ = 0;
   std::vector<uint8_t> buf_;
