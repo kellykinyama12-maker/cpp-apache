@@ -103,7 +103,10 @@ bool iequals(std::string_view a, std::string_view b) noexcept {
 }
 
 void Headers::add(std::string_view name, std::string_view value) {
-  fields_.emplace_back(to_lower(name), std::string(value));
+  // Most messages carry a handful of fields: one allocation, not several.
+  if (fields_.capacity() == 0) fields_.reserve(12);
+  Field& f = fields_.emplace_back(std::string(name), std::string(value));
+  for (char& c : f.first) c = lower_char(c);
 }
 
 void Headers::set(std::string_view name, std::string_view value) {

@@ -5,7 +5,11 @@ Runs on Linux after tools/bench/setup.sh (h2load with HTTP/3 and nginx with
 http_v3_module, both on AWS-LC) and tools/linux_build.sh (cpp-apache):
 
   python3 tools/bench/bench.py [--workloads a,b] [--trials 5] [--duration 60]
-                               [--workers N] [--out DIR]
+                               [--workers N] [--cache] [--baseline BIN] [--out DIR]
+
+--baseline adds a second cpp-apache binary (say, the previous commit) to
+every trial, so an optimization is measured against its baseline and nginx
+under the same host conditions; ratios are also reported per trial.
 
 Both servers run the same number of workers (one by default) confined to
 the same CPUs, with access logs off, the same
@@ -195,16 +199,16 @@ user = {os.environ.get('USER', 'root')}
 
 
 class CppApache:
-    name = "cpp-apache"
-
-    def __init__(self, work, root, backends):
+    def __init__(self, work, root, backends, binary=None, name="cpp-apache"):
+        self.name = name
+        self.binary = binary or CPP_APACHE
         self.port = free_port()
-        args = [CPP_APACHE, f"--root={root}", "--address=127.0.0.1", f"--port={self.port}", "--http3",
+        args = [self.binary, f"--root={root}", "--address=127.0.0.1", f"--port={self.port}", "--http3",
                 f"--tls-cert={work}/cert.pem", f"--tls-key={work}/key.pem", "--no-access-log", f"--workers={WORKERS}",
                 f"--proxy=/api=http://127.0.0.1:{backends.origin_port}"]
         if backends.fpm:
             args += [f"--php-fpm=127.0.0.1:{backends.fpm_ports['cpp-apache']}", "--fastcgi-pool=4"]
-        self.log = open(os.path.join(work, "cpp-apache.log"), "a")
+        self.log = open(os.path.join(work, f"{name}.log"), "a")
         self.proc = subprocess.Popen(["taskset", "-c", SERVER_CPU, *args], stdout=self.log, stderr=self.log)
         wait_port(self.port)
 
@@ -212,6 +216,8 @@ class CppApache:
         return [self.proc.pid]
 
     def version(self):
+        if self.name != "cpp-apache":
+            return f"{self.name} {self.binary}"
         return "cpp-apache " + subprocess.run(["git", "-C", os.path.dirname(os.path.abspath(__file__)), "rev-parse",
                                                "--short", "HEAD"], capture_output=True, text=True).stdout.strip()
 
@@ -358,12 +364,16 @@ def run_h2load(server, workload, duration, warmup):
 
 
 def summarize(results, workloads):
+    present = {r["server"] for r in results}
+    names = [n for n in ("cpp-apache", "baseline", "nginx") if n in present]
     lines = ["| Workload | Server | req/s (median) | range | req/s per server core | p50 | p99 | failures |",
              "|---|---|---|---|---|---|---|---|"]
-    ratios = []
+    pairs = [(a, b) for a, b in (("cpp-apache", "nginx"), ("baseline", "nginx"), ("cpp-apache", "baseline"))
+             if a in present and b in present]
+    ratio_lines = []
     for w in workloads:
         med = {}
-        for name in ("cpp-apache", "nginx"):
+        for name in names:
             rs = [r for r in results if r["workload"] == w and r["server"] == name and "error" not in r]
             if not rs:
                 lines.append(f"| {w} | {name} | (no result) | | | | | |")
@@ -376,11 +386,21 @@ def summarize(results, workloads):
             med[name] = (statistics.median(rps), statistics.median(core) if core else 0)
             lines.append(f"| {w} | {name} | {med[name][0]:,.0f} | {min(rps):,.0f}-{max(rps):,.0f} | "
                          f"{med[name][1]:,.0f} | {p50:.2f} ms | {p99:.2f} ms | {fails} |")
-        if len(med) == 2 and med["nginx"][0] > 0:
-            ratios.append((w, med["cpp-apache"][0] / med["nginx"][0],
-                           med["cpp-apache"][1] / med["nginx"][1] if med["nginx"][1] else 0))
-    lines += ["", "| Workload | cpp-apache / nginx (req/s) | (req/s per core) |", "|---|---|---|"]
-    lines += [f"| {w} | {a:.2f}x | {b:.2f}x |" for w, a, b in ratios]
+        for a, b in pairs:
+            if a not in med or b not in med or not med[b][0]:
+                continue
+            # Servers in one trial run back to back, so a per-trial ratio is
+            # less exposed to a host whose speed drifts between trials.
+            by_trial = {}
+            for r in results:
+                if r["workload"] == w and r["server"] in (a, b) and "error" not in r:
+                    by_trial.setdefault(r["trial"], {})[r["server"]] = r["req_per_s"]
+            paired = [t[a] / t[b] for t in by_trial.values() if a in t and b in t and t[b]]
+            pm = f"{statistics.median(paired):.2f}x ({min(paired):.2f}-{max(paired):.2f})" if paired else "-"
+            core = f"{med[a][1] / med[b][1]:.2f}x" if med[b][1] else "-"
+            ratio_lines.append(f"| {w} | {a} / {b} | {pm} | {med[a][0] / med[b][0]:.2f}x | {core} |")
+    lines += ["", "| Workload | Ratio | Median per-trial ratio (range) | Ratio of medians | Per core |",
+              "|---|---|---|---|---|", *ratio_lines]
     return "\n".join(lines)
 
 
@@ -397,6 +417,8 @@ def main() -> int:
                     help="cpp-apache --static-cache against nginx open_file_cache (1 s validity)")
     ap.add_argument("--workers", type=int, default=1,
                     help="workers per server (cpp-apache --workers, nginx worker_processes)")
+    ap.add_argument("--baseline", metavar="BIN",
+                    help="also run this cpp-apache binary (e.g. a build of the previous commit) in every trial")
     args = ap.parse_args()
     place(args.workers)
     global CACHE
@@ -435,6 +457,8 @@ def main() -> int:
         for w in workloads:
             # Fresh servers per workload, so one workload cannot affect the next.
             servers = [CppApache(work, root, backends), Nginx(work, root, backends)]
+            if args.baseline:
+                servers.append(CppApache(work, root, backends, binary=args.baseline, name="baseline"))
             meta.setdefault("servers", {s.name: s.version() for s in servers})
             for trial in range(args.trials):
                 order = servers[:]

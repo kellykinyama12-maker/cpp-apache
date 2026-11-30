@@ -113,16 +113,19 @@ StaticResponse plan_static(const Config& config, const Request& r, const Resolut
     s.headers.add("allow", "GET, HEAD");
     return s;
   }
-  Resolution target = res;
-  if (target.kind == Resolution::Kind::NotFound && config.spa_fallback) {
+  // The resolution as given, or the SPA shell: copied only for the fallback.
+  const Resolution* chosen = &res;
+  Resolution spa;
+  if (res.kind == Resolution::Kind::NotFound && config.spa_fallback) {
     // Client-side routing: an extensionless miss gets the app shell; a
     // missing asset (with an extension) still 404s.
     const std::string_view last = std::string_view(r.path).substr(r.path.rfind('/') + 1);
     if (last.find('.') == std::string_view::npos) {
-      Resolution spa = resolve(config, *config.spa_fallback, *config.spa_fallback, "");
-      if (spa.kind == Resolution::Kind::File) target = std::move(spa);
+      spa = resolve(config, *config.spa_fallback, *config.spa_fallback, "");
+      if (spa.kind == Resolution::Kind::File) chosen = &spa;
     }
   }
+  const Resolution& target = *chosen;
   switch (target.kind) {
     case Resolution::Kind::Redirect: {
       StaticResponse s = generated(301, r);
@@ -148,7 +151,7 @@ StaticResponse plan_static(const Config& config, const Request& r, const Resolut
   *p++ = '-';
   p = std::to_chars(p, p + 16, static_cast<uint64_t>(target.info.mtime_ns), 16).ptr;
   *p++ = '"';
-  const std::string etag(tag, p);
+  const std::string_view etag(tag, static_cast<size_t>(p - tag));
   const std::string last_modified = http_date(modified);
 
   StaticResponse s;
@@ -185,7 +188,11 @@ StaticResponse plan_static(const Config& config, const Request& r, const Resolut
     return s;
   }
 
+#ifdef _WIN32
   s.headers.add("content-type", mime_type_for(target.file.filename().string()));
+#else
+  s.headers.add("content-type", mime_type_for(target.file.native()));  // no path or string copy
+#endif
   s.headers.add("accept-ranges", "bytes");
   validators(s);
   ByteRange range;

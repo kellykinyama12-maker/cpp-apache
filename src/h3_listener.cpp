@@ -86,7 +86,9 @@ class H3Listener::H3Exchange : public Exchange {
     char code[4];
     const auto c = std::to_chars(code, code + sizeof(code), status);
     std::string date;
-    std::vector<cq::h3::HeaderRef> h;
+    // Reused per thread: send_response encodes the views before returning.
+    thread_local std::vector<cq::h3::HeaderRef> h;
+    h.clear();
     h.reserve(headers.size() + 3);
     h.push_back({":status", std::string_view(code, static_cast<size_t>(c.ptr - code))});
     for (const auto& [name, value] : headers) {

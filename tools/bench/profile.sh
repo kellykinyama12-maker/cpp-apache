@@ -3,6 +3,8 @@
 #
 #   tools/bench/profile.sh PATH [h2load args...]     e.g. profile.sh /1k.bin -c 32 -m 16
 #
+# SERVER_ARGS adds cpp-apache flags, e.g. SERVER_ARGS=--static-cache.
+#
 # Builds cpp-apache Release with symbols and frame pointers in
 # build/linux-prof, serves a scratch site with files 1k.bin, 100k.bin and
 # 1m.bin, records 10 s with perf, and prints the top symbols.
@@ -29,7 +31,7 @@ done
   -out "$W/cert.pem" -days 30 -subj /CN=localhost 2>/dev/null
 PORT=18555
 taskset -c 2 "$BUILD/cpp-apache" --root="$W/root" --address=127.0.0.1 --port=$PORT --http3 \
-  --tls-cert="$W/cert.pem" --tls-key="$W/key.pem" --no-access-log >"$W/server.log" 2>&1 &
+  --tls-cert="$W/cert.pem" --tls-key="$W/key.pem" --no-access-log ${SERVER_ARGS:-} >"$W/server.log" 2>&1 &
 PID=$!
 trap 'kill -INT $PID 2>/dev/null || true' EXIT
 sleep 1
